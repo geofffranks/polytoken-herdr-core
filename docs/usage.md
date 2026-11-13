@@ -41,6 +41,38 @@ hc attach worker
 
 The Herdr app invokes terminal controls automatically. When using hc directly, Ctrl+\\ detaches its viewer; `hc get worker` reads status and `hc send worker 'Next task' --if idle --wait` sends ordinary work. `hc kill worker` and `hc rm worker` finish it. Inspect a failed send before retrying. Humans handle agreements, authentication, permissions and questions; never send approval keys or force a blocked send.
 
+## Launch configuration (opt-in)
+
+Without configuration, `run` and `launch` keep the disposable behavior: a private temporary registry that is reaped and deleted after its session-specific cleanup succeeds. An optional operator file changes the defaults for both commands, including app-menu launches:
+
+`$XDG_CONFIG_HOME/polytoken-herdr/launch.json` (default `~/.config/polytoken-herdr/launch.json`), overridable with `POLYTOKEN_HERDR_LAUNCH_CONFIG`. The file must be a regular, owner-only (0600) file owned by your user:
+
+```json
+{
+  "storage": {"mode": "native"},
+  "environment": {"POLYTOKEN_BRIDGE_ENABLE": "1"},
+  "environment_files": ["~/polytoken-herdr/bridge.env"]
+}
+```
+
+`storage.mode` selects where new sessions live:
+
+- `disposable` (default): today's private temporary registry, deleted after its scoped reap.
+- `native`: no CLI registry is passed, so Polytoken uses its retained native registry. Sessions appear in `polytoken sessions` and stay resumable after the pane or daemon exits.
+- `explicit`: pass `storage.sessions_dir` (absolute, or starting with `~`). The adapter never reaps or deletes a caller-owned registry.
+
+Command-line selections override the file: `run` and `launch` both accept `--storage disposable|native|explicit` and `--sessions-dir DIRECTORY`. Selecting a disposable and a caller-owned registry in the same invocation fails instead of creating ambiguous cleanup ownership.
+
+`environment` values and `environment_files` are data, not shell code. Files are strict dotenv: `KEY=value`, single-quoted values are fully literal, double-quoted values support `\\`, `\"`, `\n`, `\t`, `\r`. Blank lines and `#` comments are allowed. Rejected: duplicate keys in one file, `export` prefixes, command substitution, NUL bytes, and values longer than 64 KiB per file. Malformed input fails the launch; nothing is sourced or executed.
+
+Environment files must be regular, owner-only files owned by your user. After expansion, every path component is opened without following symlinks: a symlinked HOME, config directory, or any ancestor of the file is rejected, and paths through symlinked system directories (on macOS, `/tmp` or `/var`) need the `~` form or their real path. The configuration file itself must also live at a symlink-free real path; a symlinked location is treated as no configuration, while an explicit `POLYTOKEN_HERDR_LAUNCH_CONFIG` that traverses a symlink is rejected. Values never appear in error output, terminal labels, or command lines.
+
+Merge order: the inherited environment first, then environment files in declaration order, then configured literal values. Unrelated inherited variables are preserved. The adapter's own per-session variables (reporter binding and the selected registry) always win and cannot be set in the configuration or in environment files. `.bashrc` is not part of this contract; keep integration variables here and credentials in an owner-only environment file, never in this JSON file.
+
+With `storage.mode` set to `native`, the launch environment must select the same native data root (`$XDG_DATA_HOME` or `~/.local/share`, plus `polytoken`) as the environment that lists sessions, and root variables must be absolute. When `POLYTOKEN_BRIDGE_ENABLE` is on, the Discord bridge's native data root must match too, from every place it is configured: the `BRIDGE_SESSIONS_DIR` environment variable, the `sessions_dir` entry in the connector configuration (`BRIDGE_CONNECTOR_CONFIG`, default `~/.config/polytoken/discord-bridge/connector.json`), and the connector data-root variable `POLYTOKEN_SESSIONS_DIR`. A missing or unreadable connector configuration fails open for connector compatibility; an existing configuration with a different root is rejected before the terminal is created. In native mode the derived registry is recorded in the `polytoken.sessions_dir` label, so `restore` and Herdr's recent-session resume reach the same store; only the CLI `--sessions-dir` flag is omitted.
+
+Discord connectivity is opt-in per launch through `POLYTOKEN_BRIDGE_ENABLE=1`. Already-running sessions are never attached retroactively; restart or resume them under the configured launcher. Retained sessions remain under Polytoken's own lifecycle: Ctrl-C ends the daemon while history stays resumable, Ctrl-D detaches and leaves the daemon running, and `polytoken attach`/`continue` behave unchanged.
+
 ## Status meaning and limitations
 
 [Polytoken's reporter](https://docs.polytoken.dev/using-polytoken/tui-orchestrators/) decides status:

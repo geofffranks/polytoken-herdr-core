@@ -49,11 +49,22 @@ process disappearance; they cannot rule out unobserved detached processes.
 - `config.py` migrates obsolete project/global adapter hooks with a retained
   backup, preserving other configuration. No new status hooks are installed;
   status no longer depends on project hook discovery.
+- `launchconfig.py` loads the optional operator launch file (`~/.config/polytoken-herdr/launch.json`,
+  overridable with `POLYTOKEN_HERDR_LAUNCH_CONFIG`): storage mode
+  (`disposable` default, `native`, `explicit`), literal environment values and
+  strict owner-only dotenv files. File access walks every component from /
+  with no symlinks, opens the final file non-blocking, validates the opened
+  identity, and reads bounded; values never reach argv, logs, labels or
+  errors. Native mode validates that the launch environment selects the same
+  native data root as the listing environment and, when connectivity is on,
+  the bridge registry variable, the connector configuration's `sessions_dir`
+  (`BRIDGE_CONNECTOR_CONFIG`, default `~/.config/polytoken/discord-bridge/connector.json`),
+  and the connector data-root variable `POLYTOKEN_SESSIONS_DIR`.
 - `scripts/` contains isolated probes; `tests/` contains unittest regressions.
 
 ## Verified delivery and follow-up roadmap
 
-86 tests pass. The built-in callback bridge has isolated working/idle/blocked,
+121 tests pass, including launch-configuration and run/launch storage-parity regressions. The built-in callback bridge has isolated working/idle/blocked,
 release and split-CSI runtime evidence on hc 0.1.20. After an operator decided the agreement in its original scratch HOME, stock
 Polytoken 0.9.7 passed start/release/restore, follow-up and unanswered blocked-input
 checks through the public adapter. No acceptance records were copied. Earlier

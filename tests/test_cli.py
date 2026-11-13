@@ -13,7 +13,7 @@ class CliTests(unittest.TestCase):
                                             "--continue", "valid-id"]), \
                  patch.object(cli, "run", return_value=0) as run:
                 self.assertEqual(cli.main(), 0)
-                run.assert_called_once_with(None, None, None, "valid-id", "/path with spaces")
+                run.assert_called_once_with(None, None, None, "valid-id", "/path with spaces", None)
 
     def test_obsolete_hook_command_is_silent_and_succeeds(self):
         import subprocess
@@ -40,3 +40,29 @@ class CliTests(unittest.TestCase):
                 run(None, None, None, "-bad")
             wait.assert_not_called()
             temporary.assert_not_called()
+
+    def test_run_forwards_storage_selection(self):
+        with patch.object(sys, "argv", ["polytoken-herdr", "run", "--global",
+                                        "--storage", "native"]), \
+             patch.object(cli, "run", return_value=0) as run:
+            self.assertEqual(cli.main(), 0)
+            run.assert_called_once_with(None, None, None, None, None, "native")
+
+    def test_launch_validates_storage_before_spawning_and_forwards_the_selection(self):
+        with patch.object(sys, "argv", ["polytoken-herdr", "launch", "--global",
+                                        "--name", "worker", "--storage", "native"]), \
+             patch.object(cli, "launch_selection", return_value=("native", None)) as selection, \
+             patch.object(cli.subprocess, "call", return_value=0) as call:
+            self.assertEqual(cli.main(), 0)
+            selection.assert_called_once_with(None, "native")
+            command = call.call_args.args[0]
+        self.assertIn("--storage", command)
+        self.assertEqual(command[command.index("--storage") + 1], "native")
+
+    def test_launch_config_failure_creates_no_terminal(self):
+        with patch.object(sys, "argv", ["polytoken-herdr", "launch", "--global",
+                                        "--name", "worker"]), \
+             patch.object(cli, "launch_selection", side_effect=ValueError("bad configuration")), \
+             patch.object(cli.subprocess, "call") as call:
+            self.assertEqual(cli.main(), 1)
+            call.assert_not_called()

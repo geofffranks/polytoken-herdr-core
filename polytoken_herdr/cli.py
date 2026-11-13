@@ -6,7 +6,7 @@ from pathlib import Path
 
 from .appconfig import app_home, default_launcher, install_app, remove_app
 from .config import global_directory, prepare, prepare_global, remove_global
-from .launcher import launch_command, run
+from .launcher import launch_command, launch_selection, run
 from .reporter import callback, restore_labels
 
 
@@ -42,11 +42,13 @@ def main():
         location.add_argument("--global", dest="global_config", action="store_true")
         command.add_argument("--model")
         command.add_argument("--prompt")
+        command.add_argument("--storage", choices=("disposable", "native", "explicit"),
+                             help="Override the configured storage mode for this session")
+        command.add_argument("--sessions-dir", help="Use a caller-owned native registry; it will not be reaped")
         if name == "launch":
             command.add_argument("--name", required=True)
             command.add_argument("--cwd", default=".")
         else:
-            command.add_argument("--sessions-dir", help="Use a caller-owned native registry; it will not be reaped")
             command.add_argument("--continue", dest="resume", metavar="SESSION_ID",
                                  help="Resume a stored Polytoken session; --model and --prompt are ignored")
     args = parser.parse_args()
@@ -83,8 +85,10 @@ def main():
             identifier, sessions = restore_labels()
             return run(None, None, None, identifier, sessions)
         if args.command == "launch":
-            return subprocess.call(launch_command(args.name, args.cwd, args.config, args.model, args.prompt))
-        return run(args.config, args.model, args.prompt, args.resume, args.sessions_dir)
+            mode, directory = launch_selection(args.sessions_dir, args.storage)
+            return subprocess.call(launch_command(args.name, args.cwd, args.config,
+                                                  args.model, args.prompt, mode, directory))
+        return run(args.config, args.model, args.prompt, args.resume, args.sessions_dir, args.storage)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         print(f"polytoken-herdr: {error}", file=sys.stderr)
         return 1

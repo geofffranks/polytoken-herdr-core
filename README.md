@@ -56,6 +56,20 @@ Ctrl+\\ detaches the viewer. For direct herdr-core users, `hc get worker` reads 
 
 The adapter records the session ID and registry as terminal labels. `polytoken-herdr restore` resumes those labels from the same terminal. It validates the ID and never executes a callback's supplied resume command. An isolated stock-TUI check verified restoration from a retained caller-owned registry. A new managed session's private history is disposable and cannot be restored after cleanup deletes it.
 
+## Opt-in retained storage
+
+By default sessions stay disposable. An operator configuration file can retain new sessions in Polytoken's native history so they appear in `polytoken sessions` and Herdr's recent-session list, and can pass literal environment variables and owner-only environment files to Polytoken in both `run` and `launch`:
+
+```json
+{
+  "storage": {"mode": "native"},
+  "environment": {"POLYTOKEN_BRIDGE_ENABLE": "1"},
+  "environment_files": ["~/polytoken-herdr/bridge.env"]
+}
+```
+
+This file lives at `~/.config/polytoken-herdr/launch.json`; credentials never go in it, and environment files are read as data, never sourced. See [the usage guide](docs/usage.md) for the storage modes, precedence rules, and the native-root consistency check. Already-running sessions are not attached retroactively; start or resume them under the configured launcher.
+
 ## Upgrade from hooks
 
 `prepare --global` now removes obsolete global adapter hooks; it installs none. `remove --global` does the same cleanup. To migrate an old project configuration, run:
