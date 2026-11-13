@@ -106,7 +106,8 @@ def probe() -> None:
             hc("server", "start")
             if shutil.which("herdr-app"):
                 checked = subprocess.run(["herdr-app", "check", str(ROOT / "mods/polytoken")],
-                                         env=env, cwd=root, capture_output=True, text=True, timeout=15, check=True)
+                                         env=env, cwd=root, capture_output=True, text=True,
+                                         timeout=60, check=True)
                 print("mod check:", checked.stdout.strip(), flush=True)
             result = hc("run", "--bg", "--json", "--no-parent", "--no-notify", "--name", "callback-probe",
                         sys.executable, str(Path(__file__).resolve()), "--proxy-emit", control)

@@ -10,14 +10,22 @@ import signal
 import subprocess
 import sys
 import termios
+import threading
 import tty
 
 
-def run_proxy(command, env, output, input_fd=0):
+def run_proxy(command, env, output, input_fd=0, supervise=None):
+    """Forward a private child PTY through the single serialized terminal writer.
+
+    ``supervise(child, stop_event)`` runs in a daemon thread beside the proxy
+    loop and may end the child early; the event is set when the proxy exits.
+    """
     master, slave = pty.openpty()
     child = None
     saved = None
     previous_resize = signal.getsignal(signal.SIGWINCH)
+    supervisor_thread = None
+    stop_supervisor = threading.Event()
 
     def resize(*args):
         with suppress(OSError, termios.error):
@@ -31,6 +39,10 @@ def run_proxy(command, env, output, input_fd=0):
         helper = str(Path(__file__).with_name("pty_child.py").resolve())
         child = subprocess.Popen([sys.executable, helper, *command], env=env,
                                  stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+        if supervise is not None:
+            supervisor_thread = threading.Thread(target=supervise,
+                                                 args=(child, stop_supervisor), daemon=True)
+            supervisor_thread.start()
         # Retain the slave until after draining: macOS can discard unread
         # output when the final slave closes. Child exit is observed via poll.
         os.set_blocking(master, False)
@@ -89,6 +101,9 @@ def run_proxy(command, env, output, input_fd=0):
                 break
         return child.wait(timeout=5)
     finally:
+        stop_supervisor.set()
+        if supervisor_thread is not None:
+            supervisor_thread.join(timeout=2)
         try:
             signal.signal(signal.SIGWINCH, previous_resize)
             if child is not None and child.poll() is None:

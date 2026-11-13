@@ -1,6 +1,8 @@
 """Launch attached Polytoken with its built-in Herdr status reporter."""
 # pattern: Imperative Shell
+import json
 import os
+import re
 import signal
 from contextlib import contextmanager
 from pathlib import Path
@@ -8,6 +10,8 @@ import subprocess
 import shutil
 import sys
 import tempfile
+import threading
+import time
 
 from .report import polytoken_command, session_id
 from .reporter import reporter_environment
@@ -17,30 +21,47 @@ from .stream import SerializedOutput
 from .proxy import run_proxy
 
 
-def launch_command(name, cwd, config, model, prompt, mode=None, directory=None):
-    command = ["hc", "run", "--bg", "--name", name, "--cwd", str(Path(cwd).resolve()),
-               sys.executable, str(Path(__file__).with_name("entry.py").resolve()), "run"]
+def entry_argv(subcommand):
+    """Absolute interpreter + entrypoint argv for one adapter subcommand."""
+    return [sys.executable, str(Path(__file__).with_name("entry.py").resolve()),
+            subcommand]
+
+
+def launch_command(name, cwd, config, model, prompt, mode=None, directory=None,
+                   launch_config=None, labels=(), facet=None):
+    # Unattended launches must not die with the short-lived launching process
+    # or its parent terminal; documented hc lifetime options cover both.
+    command = ["hc", "run", "--bg", "--no-parent", "--outlive-parent",
+               "--name", name, "--cwd", str(Path(cwd).resolve())]
+    for label in labels:
+        command += ["--label", label]
+    command += entry_argv("run")
     command += ["--global"] if config is None else ["--config", str(Path(config).resolve())]
+    if launch_config is not None:
+        command += ["--launch-config", str(Path(os.path.expanduser(launch_config)).resolve())]
     if mode is not None:
         command += ["--storage", mode]
     if directory is not None:
         command += ["--sessions-dir", directory]
-    if model:
+    if facet is not None:
+        command += ["--facet", facet]
+    if model is not None:
         command += ["--model", model]
-    if prompt:
+    if prompt is not None:
         command += ["--prompt", prompt]
     return command
 
 
-def launch_selection(sessions, storage):
+def launch_selection(sessions, storage, resume=False, launch_config=None):
     """Resolve and validate storage for a background launch before creating it.
 
     The resolved selection travels to the child as plain flags; environment
     values never do. The child reads the same configuration and environment
     files locally and re-validates before starting Polytoken.
     """
-    settings = launchconfig.load()
-    mode, directory = launchconfig.resolve_selection(sessions, storage, settings)
+    settings = launchconfig.load(launch_config)
+    mode, directory = launchconfig.resolve_selection(sessions, storage, settings,
+                                                     resume=resume)
     effective = launchconfig.merged_environment(settings, dict(os.environ))
     launchconfig.validate_native_roots(mode, effective, dict(os.environ))
     return mode, directory
@@ -98,13 +119,15 @@ def wait_for_tui(command, env):
 
 
 @termination_cleanup()
-def run(config, model, prompt, resume=None, sessions=None, storage=None):
+def run(config, model, prompt, resume=None, sessions=None, storage=None,
+        launch_config=None, facet=None):
     if resume is not None:
         session_id(resume)
     # Outside hc, use native Polytoken with no reporter or registry changes.
     if not os.environ.get("HC_TERMINAL_ID"):
-        return wait_for_tui(polytoken_command(config, sessions, model, prompt, resume), dict(os.environ))
-    settings = launchconfig.load()
+        return wait_for_tui(polytoken_command(config, sessions, model, prompt, resume, facet),
+                            dict(os.environ))
+    settings = launchconfig.load(launch_config)
     mode, sessions = launchconfig.resolve_selection(
         sessions, storage, settings, resume=sessions is None and resume is not None)
     effective = launchconfig.merged_environment(settings, dict(os.environ))
@@ -121,11 +144,296 @@ def run(config, model, prompt, resume=None, sessions=None, storage=None):
         # records the same root the validated environment selects.
         registry = launchconfig.native_registry(effective)
     env = reporter_environment(effective, registry)
+    mark_terminal(["polytoken.managed=1"])
+    if resume is not None:
+        # The exact continuation is known at creation: bind session and
+        # registry labels before any callback can arrive.
+        mark_terminal([f"polytoken.session={resume}",
+                       f"polytoken.sessions_dir={registry or ''}"])
+        supervise = None
+    else:
+        supervise = bind_new_session_identity(registry or "")
     try:
         with terminal_output() as sink:
-            return run_proxy(polytoken_command(config, sessions, model, prompt, resume),
-                             env, SerializedOutput(sink))
+            return run_proxy(polytoken_command(config, sessions, model, prompt, resume, facet),
+                             env, SerializedOutput(sink), supervise=supervise)
     finally:
         if root is not None:
             ignore_termination()
             cleanup_registry(root, env)
+
+
+def daemon_record(registry, identifier):
+    """Locate one session's record in a registry, or None when absent.
+
+    Read-only viewer data: the record is used only for liveness watching.
+    """
+    for candidate in (Path(registry) / identifier / "record.json",
+                      Path(str(registry) + "-v1") / identifier / "record.json"):
+        try:
+            if candidate.is_symlink():
+                return None
+            return json.loads(candidate.read_text())
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+WATCHDOG_SECONDS = 1.0
+
+
+def daemon_process_gone(record):
+    """True only when the recorded daemon process no longer exists.
+
+    Conservative on purpose: an unknown or unreadable record keeps the view,
+    so a busy or restarting daemon never loses its viewer.
+    """
+    pid = record.get("pid") if isinstance(record, dict) else None
+    if type(pid) is not int or pid <= 1:
+        return False
+    try:
+        result = subprocess.run(["ps", "-p", str(pid), "-o", "stat="],
+                                capture_output=True, text=True, timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    state = result.stdout.strip()
+    return result.returncode != 0 or not state or state.startswith("Z")
+
+
+def watch_daemon(record, child, stop):
+    """Retire the view TUI once its daemon is gone; never touch the daemon.
+
+    The strict-attach TUI outlives a terminated daemon, which would leave a
+    live view terminal with frozen agent status. This watcher runs beside the
+    serialized proxy, signals only this view's own child, and exits as soon
+    as the proxy finishes.
+    """
+    while not stop.wait(WATCHDOG_SECONDS):
+        if daemon_process_gone(record):
+            try:
+                child.terminate()
+            except (ProcessLookupError, OSError):
+                pass
+            return
+
+
+def attach_command(sessions, config, identifier):
+    """Strict attach argv for one exact live session; never continue or new."""
+    command = ["polytoken", "attach"]
+    if sessions is not None:
+        command += ["--sessions-dir", str(sessions)]
+    return command + ["--", identifier]
+
+
+def mark_terminal(labels):
+    """Best-effort creation-side labels on this adapter-owned hc terminal.
+
+    A failed label write never kills the session; it only delays exact
+    association until the reporter callback binds the same values.
+    """
+    terminal = os.environ.get("HC_TERMINAL_ID")
+    if not terminal:
+        return
+    try:
+        subprocess.run(["hc", "label", terminal, *labels],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=2, check=True)
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"polytoken-herdr: terminal label failed: {error}", file=sys.stderr)
+
+
+def mark_view_started(env):
+    """Record, at the terminal, that this view's TUI was asked to attach.
+
+    This is an attempt marker only and never proves attachment: readiness
+    requires reporter evidence (view.attachment_ready), and a strict-attach
+    failure finishes the terminal instead. The label exists so a caller can
+    distinguish "attach attempted" from "terminal created".
+    """
+    mark_terminal(["polytoken.view.started=1"])
+
+
+def _process_table():
+    """One bounded process listing (pid, ppid, elapsed seconds, command)."""
+    result = subprocess.run(["ps", "-axo", "pid=,ppid=,etime=,command="],
+                            capture_output=True, text=True, timeout=5, check=False)
+    rows = []
+    for line in result.stdout.splitlines():
+        fields = line.strip().split(None, 3)
+        if len(fields) == 4 and fields[0].isdigit() and fields[1].isdigit():
+            try:
+                rows.append((int(fields[0]), int(fields[1]),
+                             _elapsed_seconds(fields[2]), fields[3]))
+            except ValueError:
+                continue
+    return rows
+
+
+def _elapsed_seconds(text):
+    """Parse ps etime ([[dd-]hh:]mm:ss) into seconds; raises on unknown shapes."""
+    days = 0
+    if "-" in text:
+        days, text = text.split("-", 1)
+        days = int(days)
+    parts = [int(part) for part in text.split(":")]
+    while len(parts) < 3:
+        parts.insert(0, 0)
+    return days * 86400 + parts[-3] * 3600 + parts[-2] * 60 + parts[-1]
+
+
+def _descendants(root_pid, rows):
+    """PIDs descending from one root in the given snapshot."""
+    parents = {pid: ppid for pid, ppid, _, _ in rows}
+    descendants = set()
+    frontier = [root_pid]
+    while frontier:
+        current = frontier.pop()
+        for pid, ppid in parents.items():
+            if ppid == current and pid not in descendants:
+                descendants.add(pid)
+                frontier.append(pid)
+    return descendants
+
+
+def _candidate_session_ids(commands):
+    """Collect --session-id shaped tokens from descendant arguments as hints.
+
+    These are never trusted alone: a prompt may contain daemon-shaped words
+    or a fake session id, so every candidate must clear exact registry
+    corroboration before any label is written.
+    """
+    candidates = set()
+    for command in commands:
+        for match in re.finditer(r"--session-id[ =]([A-Za-z0-9._][A-Za-z0-9._-]*)", command):
+            candidates.add(match.group(1))
+    return candidates
+
+
+def _argv_tokens(command):
+    return command.split()
+
+
+def _daemon_matches_record(command, candidate, registry):
+    """Conservative token checks that one process may be the session's daemon.
+
+    ps flattens argv into one string, so these token checks cannot promise the
+    process's true argv boundary; they are deliberately conservative in the
+    no-bind direction: any doubt fails here and the reporter callback remains
+    the binding authority. Requires the invocation to start with a `polytoken
+    daemon` pair, the exact session id as the --session-id operand, and the
+    registry path as the immediate --sessions-dir operand.
+    """
+    tokens = _argv_tokens(command)
+    if len(tokens) < 2 or not tokens[0].endswith("polytoken") or tokens[1] != "daemon":
+        return False
+    for index, token in enumerate(tokens):
+        if token == f"--session-id={candidate}":
+            break
+        if token == "--session-id" and index + 1 < len(tokens) \
+                and tokens[index + 1] == candidate:
+            break
+    else:
+        return False
+    real = os.path.realpath(registry)
+    for index, token in enumerate(tokens):
+        if token == "--sessions-dir" and index + 1 < len(tokens) \
+                and tokens[index + 1] in (str(registry), real):
+            break
+        if token in (f"--sessions-dir={registry}", f"--sessions-dir={real}"):
+            break
+    else:
+        return False
+    return True
+
+
+def _session_id_from_tree(root_pid, rows, registry):
+    """Bind the exact session id of this TUI's own daemon, or wait.
+
+    Descendant text is only a hint. A candidate is corroborated only when the
+    registry record for that exact session exists, its recorded daemon PID is
+    one of the validated descendants of this terminal's own TUI, that PID runs
+    an invocation passing the conservative daemon token checks for exactly
+    this session and registry, and the daemon did not start before the TUI
+    (process start token). Multiple corroborated candidates stay unbound; the
+    reporter callback remains the final validating authority.
+    """
+    by_pid = {pid: (ppid, elapsed, command) for pid, ppid, elapsed, command in rows}
+    own = by_pid.get(root_pid)
+    if own is None:
+        return None
+    tui_elapsed = own[1]
+    descendants = _descendants(root_pid, rows)
+    commands = [by_pid[pid][2] for pid in descendants if pid in by_pid]
+    corroborated = []
+    for candidate in sorted(_candidate_session_ids(commands)):
+        record = daemon_record(registry, candidate)
+        if not isinstance(record, dict) or record.get("session_id") != candidate:
+            continue
+        pid = record.get("pid")
+        if type(pid) is not int or pid <= 1 or pid not in descendants:
+            continue
+        _, elapsed, command = by_pid[pid]
+        if not _daemon_matches_record(command, candidate, registry):
+            continue
+        if type(elapsed) is not int or type(tui_elapsed) is not int \
+                or elapsed > tui_elapsed + 2:
+            continue
+        corroborated.append(candidate)
+    return corroborated[0] if len(corroborated) == 1 else None
+
+
+IDENTITY_BIND_SECONDS = 30.0
+
+
+def bind_new_session_identity(registry):
+    """Supervise a managed new-session TUI and bind its exact session labels.
+
+    The binding uses only this adapter's own process tree as the hint surface
+    and the registry record as the authority, never a registry scan,
+    newest-session or cwd inference, and long before the first reporter
+    callback. Ambiguous candidates keep waiting; the callback binds instead.
+    """
+
+    def supervise(child, stop):
+        deadline = time.monotonic() + IDENTITY_BIND_SECONDS
+        while time.monotonic() < deadline and not stop.is_set():
+            identifier = _session_id_from_tree(child.pid, _process_table(), registry)
+            if identifier is not None:
+                mark_terminal([f"polytoken.session={identifier}",
+                               f"polytoken.sessions_dir={registry}"])
+                return
+            stop.wait(0.5)
+
+    return supervise
+
+
+def run_attach(identifier, config=None, sessions=None, launch_config=None):
+    """View one exact live session through the serialized reporter path.
+
+    The child owns no registry: there is no creation, no resume, no reap and
+    no cleanup, so ending the view cannot affect the daemon. Outside an hc
+    terminal this is a plain strict attach with no reporter environment.
+    """
+    session_id(identifier)
+    if not os.environ.get("HC_TERMINAL_ID"):
+        return wait_for_tui(attach_command(sessions, config, identifier), dict(os.environ))
+    settings = launchconfig.load(launch_config)
+    effective = launchconfig.merged_environment(settings, dict(os.environ))
+    if sessions is not None:
+        registry = str(Path(os.path.expanduser(sessions)).resolve())
+    else:
+        launchconfig.validate_native_roots("native", effective, dict(os.environ))
+        registry = launchconfig.native_registry(effective)
+    env = reporter_environment(effective, registry)
+    mark_view_started(env)
+    supervisor = None
+    pinned = registry if sessions is not None else registry
+    if pinned is not None:
+        record = daemon_record(pinned, identifier)
+        if record is not None:
+            def supervisor(child, stop, record=record):
+                watch_daemon(record, child, stop)
+    with terminal_output() as sink:
+        return run_proxy(attach_command(registry if sessions is not None else None,
+                                        config, identifier),
+                         env, SerializedOutput(sink), supervise=supervisor)

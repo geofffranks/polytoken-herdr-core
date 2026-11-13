@@ -41,6 +41,17 @@ hc attach worker
 
 The Herdr app invokes terminal controls automatically. When using hc directly, Ctrl+\\ detaches its viewer; `hc get worker` reads status and `hc send worker 'Next task' --if idle --wait` sends ordinary work. `hc kill worker` and `hc rm worker` finish it. Inspect a failed send before retrying. Humans handle agreements, authentication, permissions and questions; never send approval keys or force a blocked send.
 
+## Background views of live sessions
+
+Automation that already created a daemon can open a Herdr view of that exact session without owning it:
+
+```sh
+polytoken-herdr view --session EXACT_ID --sessions-dir /registry/sessions --wait-ready 20 --json
+polytoken-herdr view-close --terminal t9 --session EXACT_ID --json
+```
+
+`view` strictly attaches (`polytoken attach`) inside a new background terminal; it never creates, resumes or reaps a daemon, and a stopped session fails inside the terminal without resuming it. The result document separates terminal creation (`created`) from the attach attempt (`started`) from proven attachment (`ready`: only actual reporter evidence — an agent report or live agent status on a still-live terminal; hc's reported flag persists past a failed attach and never counts) from agent reporting (`reported`, `status`). `wait` classifies a waited result as `reported`, `finished`, or `timeout` (live and started but unproven — often a first-run agreement awaiting a human decision; inspect the terminal, never resume or replay a prompt because of it). Labels recorded at creation make a concurrent or retried request reuse the same terminal, including the session's own managed terminal. `view-close` ends only the view; the daemon keeps running. A view also retires on its own when its daemon stops: the attach TUI would otherwise outlive the daemon, so the adapter watches the daemon's recorded process and ends only its own TUI child. `start` launches a new — or with `--continue`, a stored stopped — session in a background terminal with the same result document.
+
 ## Launch configuration (opt-in)
 
 Without configuration, `run` and `launch` keep the disposable behavior: a private temporary registry that is reaped and deleted after its session-specific cleanup succeeds. An optional operator file changes the defaults for both commands, including app-menu launches:

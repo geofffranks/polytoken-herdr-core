@@ -188,6 +188,8 @@ def resolve_selection(sessions, storage, config, resume=False):
     cleanup ownership. A resume without an explicit registry always keeps
     native semantics, whatever the configuration selects for new sessions.
     """
+    if sessions is not None and not sessions:
+        raise ValueError("an explicit sessions directory may not be empty")
     if sessions:
         if storage == "disposable":
             raise ValueError("disposable storage cannot also select a caller-owned registry")

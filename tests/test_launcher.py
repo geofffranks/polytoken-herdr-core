@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -44,9 +45,174 @@ class LauncherTests(unittest.TestCase):
             self.assertEqual(wait.call_args.args[0], ["polytoken", "new", "--model", "model", "--prompt", "hello"])
             self.assertEqual(wait.call_args.args[1], dict(os.environ))
 
+    def test_managed_run_passes_facet_and_marks_its_terminal(self):
+        with tempfile.TemporaryDirectory() as root, \
+             patch.dict(os.environ, {"HC_TERMINAL_ID": "t99", "HOME": root}, clear=True), \
+             patch("polytoken_herdr.launcher.tempfile.mkdtemp", return_value=root), \
+             patch("polytoken_herdr.launcher.terminal_output"), \
+             patch("polytoken_herdr.launcher.run_proxy", return_value=0) as wait, \
+             patch("polytoken_herdr.launcher.cleanup_registry") as cleanup, \
+             patch("polytoken_herdr.launcher.mark_terminal") as labels:
+            self.assertEqual(run(None, None, None, facet="plan"), 0)
+            command, env, output = wait.call_args.args
+            self.assertEqual(command[:2], ["polytoken", "new"])
+            self.assertEqual(command[command.index("--facet") + 1], "plan")
+            marked = [call.args[0] for call in labels.call_args_list]
+            self.assertIn(["polytoken.managed=1"], marked)
+
+    def test_managed_resume_binds_exact_session_and_registry_labels(self):
+        with tempfile.TemporaryDirectory() as root, \
+             patch.dict(os.environ, {"HC_TERMINAL_ID": "t99", "HOME": root}, clear=True), \
+             patch("polytoken_herdr.launcher.tempfile.mkdtemp", return_value=root), \
+             patch("polytoken_herdr.launcher.terminal_output"), \
+             patch("polytoken_herdr.launcher.run_proxy", return_value=0) as wait, \
+             patch("polytoken_herdr.launcher.cleanup_registry") as cleanup, \
+             patch("polytoken_herdr.launcher.mark_terminal") as labels:
+            self.assertEqual(run(None, None, None, "abc", None, "native"), 0)
+            self.assertEqual(wait.call_args.args[0], ["polytoken", "continue", "--", "abc"])
+            marked = [call.args[0] for call in labels.call_args_list]
+            self.assertIn(["polytoken.managed=1"], marked)
+            self.assertIn([f"polytoken.session=abc",
+                           f"polytoken.sessions_dir={Path(root) / '.local' / 'share' / 'polytoken' / 'sessions'}"],
+                          marked)
+        cleanup.assert_not_called()
+
+    def test_new_session_identity_binds_only_a_corroborated_daemon(self):
+        import json as json_module
+        from polytoken_herdr import launcher
+        with tempfile.TemporaryDirectory() as root:
+            registry = str(Path(root) / "sessions")
+            # The genuine record: session 0g01x-new, daemon pid 102.
+            genuine_dir = Path(registry) / "0g01x-new"
+            genuine_dir.mkdir(parents=True)
+            (genuine_dir / "record.json").write_text(json_module.dumps(
+                {"pid": 102, "port": 5000, "session_id": "0g01x-new"}))
+            # A decoy record for the session the prompt pretends to name.
+            decoy_dir = Path(registry) / "sibling"
+            decoy_dir.mkdir()
+            (decoy_dir / "record.json").write_text(json_module.dumps(
+                {"pid": 103, "port": 5001, "session_id": "sibling"}))
+            prompt_tui = ("/opt/bin/polytoken new --prompt Explain polytoken daemon "
+                          "--session-id sibling")
+            genuine_daemon = (f"/opt/bin/polytoken daemon --listener-fd 3 "
+                              f"--session-id 0g01x-new --sessions-dir {registry}")
+            sibling_daemon = (f"/opt/bin/polytoken daemon --session-id sibling "
+                              f"--sessions-dir {registry}")
+            other_daemon = (f"/opt/bin/polytoken daemon --session-id 0g01y-other "
+                            f"--sessions-dir {registry}")
+            wrapper = f"/bin/sh -c {prompt_tui}"
+            find = launcher._session_id_from_tree
+
+            # Review repro: a daemon-shaped prompt alone must never bind, even
+            # with a wrapper retaining the same argv. Rows mirror _process_table
+            # output: (pid, ppid, elapsed seconds, command).
+            self.assertIsNone(find(100, [
+                (100, 1, 10, prompt_tui),
+                (102, 100, 5, wrapper)], registry))
+            # An existing record for another session with a nonmatching PID
+            # (its recorded process runs a different session's daemon) never binds.
+            self.assertIsNone(find(100, [
+                (100, 1, 10, prompt_tui),
+                (101, 100, 5, prompt_tui),
+                (103, 1, 4, other_daemon)], registry))
+            # The genuine daemon corroborates: hint text plus the exact record
+            # (record session id, recorded PID, argv-shaped daemon invocation
+            # naming this session and registry, start token after our TUI).
+            self.assertEqual(find(100, [
+                (100, 1, 10, "python3 entry.py run --global"),
+                (101, 100, 5, "polytoken new --sessions-dir " + registry),
+                (102, 101, 5, genuine_daemon)], registry), "0g01x-new")
+            # Ambiguity: when the decoy record also matches its live daemon,
+            # two corroborated candidates keep waiting, unbound.
+            (decoy_dir / "record.json").write_text(json_module.dumps(
+                {"pid": 104, "port": 5001, "session_id": "sibling"}))
+            self.assertIsNone(find(100, [
+                (100, 1, 10, "python3 entry.py run --global"),
+                (101, 100, 5, prompt_tui),
+                (102, 101, 5, genuine_daemon),
+                (104, 101, 4, sibling_daemon)], registry))
+            # A daemon that predates our TUI (start token) is never ours; it
+            # stays a descendant here so only the start token rejects it.
+            self.assertIsNone(find(100, [
+                (100, 1, 10, "python3 entry.py run --global"),
+                (101, 100, 5, "polytoken new"),
+                (102, 101, 60, genuine_daemon)], registry))
+
+    def test_recorded_daemon_pid_must_be_a_validated_descendant(self):
+        """Focused2: a record matching a recent NON-descendant daemon never binds."""
+        import json as json_module
+        from polytoken_herdr import launcher
+        with tempfile.TemporaryDirectory() as root:
+            registry = str(Path(root) / "sessions")
+            genuine_dir = Path(registry) / "0g01x-new"
+            genuine_dir.mkdir(parents=True)
+            (genuine_dir / "record.json").write_text(json_module.dumps(
+                {"pid": 900, "port": 5000, "session_id": "0g01x-new"}))
+            genuine_daemon = (f"/opt/bin/polytoken daemon --session-id 0g01x-new "
+                              f"--sessions-dir {registry}")
+            prompt_tui = "/opt/bin/polytoken new --prompt Reply with: polytoken daemon --session-id 0g01x-new"
+            # The recorded daemon (pid 900) is recent and argv-exact but was
+            # re-parented (ppid 1): outside the terminal's validated ancestry.
+            # Before the terminal's own daemon appears, nothing may bind.
+            self.assertIsNone(launcher._session_id_from_tree(100, [
+                (100, 1, 10, "python3 entry.py run --global"),
+                (101, 100, 4, prompt_tui),
+                (900, 1, 4, genuine_daemon)], registry))
+
+    def test_daemon_match_requires_the_registry_as_the_sessions_dir_operand(self):
+        from polytoken_herdr import launcher
+        registry = "/owned/registry/sessions"
+        # Registry path present as an operand of a different flag, or merely
+        # mentioned later: never accepted.
+        self.assertFalse(launcher._daemon_matches_record(
+            f"/opt/bin/polytoken daemon --prompt {registry} --session-id abc", "abc",
+            registry))
+        self.assertFalse(launcher._daemon_matches_record(
+            f"/opt/bin/polytoken daemon --sessions-dir /elsewhere --session-id abc "
+            f"--log-dir {registry}", "abc", registry))
+        # The immediate --sessions-dir operand (space or equals form) is accepted.
+        self.assertTrue(launcher._daemon_matches_record(
+            f"/opt/bin/polytoken daemon --sessions-dir {registry} --session-id abc",
+            "abc", registry))
+        self.assertTrue(launcher._daemon_matches_record(
+            f"/opt/bin/polytoken daemon --session-id=abc --sessions-dir={registry}",
+            "abc", registry))
+        # Flattened-prompt words cannot fake the polytoken daemon prefix.
+        self.assertFalse(launcher._daemon_matches_record(
+            f"/opt/bin/polytoken new --prompt run polytoken daemon --session-id abc "
+            f"--sessions-dir {registry}", "abc", registry))
+
+    def test_new_session_binding_labels_from_the_corroborated_record(self):
+        import json as json_module
+        from polytoken_herdr import launcher
+        with tempfile.TemporaryDirectory() as root, \
+             patch.dict(os.environ, {"HC_TERMINAL_ID": "t9", "HOME": root}, clear=True), \
+             patch("polytoken_herdr.launcher.mark_terminal") as labels:
+            registry = Path(root) / "sessions"
+            record_dir = registry / "0g01x-new"
+            record_dir.mkdir(parents=True)
+            (record_dir / "record.json").write_text(json_module.dumps(
+                {"pid": 102, "port": 5000, "session_id": "0g01x-new"}))
+            rows = [
+                (100, 1, 10, "python3 entry.py run --global"),
+                (101, 100, 5, "polytoken new"),
+                (102, 101, 5,
+                 f"/opt/bin/polytoken daemon --session-id 0g01x-new --sessions-dir {registry}"),
+            ]
+            with patch.object(launcher, "_process_table", return_value=rows):
+                supervise = launcher.bind_new_session_identity(str(registry))
+
+                class FakeChild:
+                    pid = 100
+
+                supervise(FakeChild(), threading.Event())
+        marked = [call.args[0] for call in labels.call_args_list]
+        self.assertIn(["polytoken.session=0g01x-new",
+                       f"polytoken.sessions_dir={registry}"], marked)
+
     def test_managed_run_binds_reporter_and_cleans_only_its_private_registry(self):
         with tempfile.TemporaryDirectory() as root, \
-             patch.dict(os.environ, {"HC_TERMINAL_ID": "t99"}, clear=True), \
+             patch.dict(os.environ, {"HC_TERMINAL_ID": "t99", "HOME": root}, clear=True), \
              patch("polytoken_herdr.launcher.tempfile.mkdtemp", return_value=root), \
              patch("polytoken_herdr.launcher.terminal_output"), \
              patch("polytoken_herdr.launcher.run_proxy", return_value=0) as wait, \

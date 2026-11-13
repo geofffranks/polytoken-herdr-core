@@ -13,7 +13,7 @@ class CliTests(unittest.TestCase):
                                             "--continue", "valid-id"]), \
                  patch.object(cli, "run", return_value=0) as run:
                 self.assertEqual(cli.main(), 0)
-                run.assert_called_once_with(None, None, None, "valid-id", "/path with spaces", None)
+                run.assert_called_once_with(None, None, None, "valid-id", "/path with spaces", None, None, None)
 
     def test_obsolete_hook_command_is_silent_and_succeeds(self):
         import subprocess
@@ -46,7 +46,7 @@ class CliTests(unittest.TestCase):
                                         "--storage", "native"]), \
              patch.object(cli, "run", return_value=0) as run:
             self.assertEqual(cli.main(), 0)
-            run.assert_called_once_with(None, None, None, None, None, "native")
+            run.assert_called_once_with(None, None, None, None, None, "native", None, None)
 
     def test_launch_validates_storage_before_spawning_and_forwards_the_selection(self):
         with patch.object(sys, "argv", ["polytoken-herdr", "launch", "--global",
@@ -54,7 +54,7 @@ class CliTests(unittest.TestCase):
              patch.object(cli, "launch_selection", return_value=("native", None)) as selection, \
              patch.object(cli.subprocess, "call", return_value=0) as call:
             self.assertEqual(cli.main(), 0)
-            selection.assert_called_once_with(None, "native")
+            selection.assert_called_once_with(None, "native", launch_config=None)
             command = call.call_args.args[0]
         self.assertIn("--storage", command)
         self.assertEqual(command[command.index("--storage") + 1], "native")

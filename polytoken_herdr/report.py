@@ -62,7 +62,8 @@ def parse_report(arguments: list[str]) -> Report:
 
 
 def polytoken_command(config: str | None, sessions: str | None, model: str | None,
-                      prompt: str | None, resume: str | None = None) -> list[str]:
+                      prompt: str | None, resume: str | None = None,
+                      facet: str | None = None) -> list[str]:
     """Build native Polytoken argv, preserving every option value as one operand."""
     command = ["polytoken"]
     if config is not None:
@@ -72,8 +73,12 @@ def polytoken_command(config: str | None, sessions: str | None, model: str | Non
         command += ["--sessions-dir", str(sessions)]
     if resume is not None:
         return command + ["--", session_id(resume)]
-    if model:
+    # Explicit empty values are forwarded literally; native Polytoken owns
+    # their validity, and truthiness would silently drop them.
+    if facet is not None:
+        command += ["--facet", facet]
+    if model is not None:
         command += ["--model", model]
-    if prompt:
+    if prompt is not None:
         command += ["--prompt", prompt]
     return command
