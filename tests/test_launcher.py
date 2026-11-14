@@ -45,6 +45,31 @@ class LauncherTests(unittest.TestCase):
             self.assertEqual(wait.call_args.args[0], ["polytoken", "new", "--model", "model", "--prompt", "hello"])
             self.assertEqual(wait.call_args.args[1], dict(os.environ))
 
+    def test_reap_owned_session_uses_exact_id_and_registry_and_keeps_history(self):
+        from polytoken_herdr import launcher
+        with tempfile.TemporaryDirectory() as root:
+            registry = Path(root) / "sessions"
+            session = registry / "owned-id"
+            session.mkdir(parents=True)
+            record = session / "record.json"
+            record.write_text('{"session_id":"owned-id","pid":123}')
+            with patch("polytoken_herdr.launcher.subprocess.run") as reap:
+                launcher.reap_owned_session("owned-id", str(registry))
+            self.assertEqual(reap.call_args.args[0], ["polytoken", "reap", "--force",
+                                                     "owned-id", "--sessions-dir", str(registry)])
+            self.assertTrue(record.exists())
+
+    def test_reap_owned_session_fails_safe_without_exact_record_identity(self):
+        from polytoken_herdr import launcher
+        with tempfile.TemporaryDirectory() as root:
+            registry = Path(root) / "sessions"
+            other = registry / "other-id"
+            other.mkdir(parents=True)
+            (other / "record.json").write_text('{"session_id":"other-id","pid":123}')
+            with patch("polytoken_herdr.launcher.subprocess.run") as reap:
+                launcher.reap_owned_session("requested-id", str(registry))
+            reap.assert_not_called()
+
     def test_managed_run_passes_facet_and_marks_its_terminal(self):
         with tempfile.TemporaryDirectory() as root, \
              patch.dict(os.environ, {"HC_TERMINAL_ID": "t99", "HOME": root}, clear=True), \
@@ -209,6 +234,64 @@ class LauncherTests(unittest.TestCase):
         marked = [call.args[0] for call in labels.call_args_list]
         self.assertIn(["polytoken.session=0g01x-new",
                        f"polytoken.sessions_dir={registry}"], marked)
+
+    def test_opted_in_managed_live_resume_never_reaps_preexisting_daemon(self):
+        record = {"session_id": "preexisting", "pid": os.getpid()}
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t99", "HOME": "/tmp"}, clear=True), \
+             patch("polytoken_herdr.launcher.terminal_output"), \
+             patch("polytoken_herdr.launcher.daemon_record", return_value=record), \
+             patch("polytoken_herdr.launcher.run_proxy", return_value=0) as proxy, \
+             patch("polytoken_herdr.launcher.reap_owned_session") as reap, \
+             patch("polytoken_herdr.launcher.create_owned_session") as create:
+            self.assertEqual(run(None, None, None, "preexisting", None, "native",
+                                 reap_owned_on_exit=True), 0)
+        self.assertEqual(proxy.call_args.args[0], ["polytoken", "continue", "--", "preexisting"])
+        create.assert_not_called()
+        reap.assert_called_once_with(None, str(Path("/tmp") / ".local" / "share" /
+                                            "polytoken" / "sessions"))
+
+    def test_owned_attach_failure_reaps_exact_created_session_in_both_environments(self):
+        for terminal in ('t99', ''):
+            with self.subTest(terminal=terminal), \
+                 patch.dict(os.environ, {'HC_TERMINAL_ID': terminal, 'HOME': '/tmp'}, clear=True), \
+                 patch('polytoken_herdr.launcher.create_owned_session', return_value=('fresh', ['polytoken','attach','fresh'], {})), \
+                 patch('polytoken_herdr.launcher.terminal_output'), \
+                 patch('polytoken_herdr.launcher.run_proxy', side_effect=OSError('attach failed')), \
+                 patch('polytoken_herdr.launcher.wait_for_tui', side_effect=OSError('attach failed')), \
+                 patch('polytoken_herdr.launcher.reap_owned_session') as reap:
+                with self.assertRaisesRegex(OSError, 'attach failed'):
+                    run(None, None, None, storage='native', reap_owned_on_exit=True)
+                reap.assert_called_once_with('fresh', str(Path('/tmp')/'.local/share/polytoken/sessions'))
+
+    def test_no_attach_start_uses_exact_cli_session_id_then_strict_attach(self):
+        from types import SimpleNamespace
+        from polytoken_herdr.launcher import create_owned_session
+        record = {"session_id": "fresh-session", "pid": 54321}
+        with patch("polytoken_herdr.launcher.subprocess.run",
+                   return_value=SimpleNamespace(stdout="fresh-session\n")) as start, \
+             patch("polytoken_herdr.launcher.daemon_record", return_value=record):
+            identifier, attach, observed = create_owned_session(
+                None, "/registry/sessions", None, "hello", None, None,
+                "/registry/sessions", {})
+        self.assertEqual(identifier, "fresh-session")
+        self.assertEqual(attach, ["polytoken", "attach", "--sessions-dir",
+                                  "/registry/sessions", "--", "fresh-session"])
+        self.assertIs(observed, record)
+        self.assertIn("--no-attach", start.call_args.args[0])
+        self.assertEqual(start.call_args.args[0][-1], "--no-attach")
+
+    def test_no_attach_stopped_continuation_refuses_unchanged_daemon_pid(self):
+        from types import SimpleNamespace
+        from polytoken_herdr.launcher import create_owned_session
+        prior = {"session_id": "stored-session", "pid": 123}
+        current = {"session_id": "stored-session", "pid": 123}
+        with patch("polytoken_herdr.launcher.subprocess.run",
+                   return_value=SimpleNamespace(stdout="stored-session\n")), \
+             patch("polytoken_herdr.launcher.daemon_record", return_value=current):
+            with self.assertRaisesRegex(RuntimeError, "not newly owned"):
+                create_owned_session(None, "/registry/sessions", None, None,
+                                     "stored-session", None, "/registry/sessions", {},
+                                     previous_record=prior)
 
     def test_managed_run_binds_reporter_and_cleans_only_its_private_registry(self):
         with tempfile.TemporaryDirectory() as root, \

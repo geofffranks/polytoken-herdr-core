@@ -310,7 +310,8 @@ def _label_arguments(labels):
 
 def start_terminal(cwd=".", config=None, model=None, prompt=None, storage=None,
                    sessions_dir=None, launch_config=None, name=None, labels=(),
-                   wait_ready_seconds=None, resume=None, facet=None):
+                   wait_ready_seconds=None, resume=None, facet=None,
+                   reap_owned_on_exit=False):
     """Launch a session in a background hc terminal and return its identity.
 
     New sessions receive the supported native launch arguments (model, prompt,
@@ -332,6 +333,9 @@ def start_terminal(cwd=".", config=None, model=None, prompt=None, storage=None,
             raise ValueError("a facet cannot be combined with resuming a stored session")
     mode, directory = launch_selection(sessions_dir, storage, resume=resume is not None,
                                        launch_config=launch_config)
+    if reap_owned_on_exit and mode == "disposable":
+        mode, directory = launch_selection(sessions_dir, "native", resume=resume is not None,
+                                           launch_config=launch_config)
     # Exact registry ownership at creation: native selection is derived here
     # so the terminal carries polytoken.sessions_dir before any callback, and
     # the child re-validates the same root inside the terminal.
@@ -359,6 +363,8 @@ def start_terminal(cwd=".", config=None, model=None, prompt=None, storage=None,
         child += ["--storage", mode]
     if directory is not None:
         child += ["--sessions-dir", directory]
+    if reap_owned_on_exit:
+        child += ["--reap-owned-on-exit"]
     if resume is not None:
         child += ["--continue", resume]
     else:

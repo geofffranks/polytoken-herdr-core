@@ -101,10 +101,46 @@ def termination_cleanup():
             signal.signal(number, handler)
 
 
-def wait_for_tui(command, env):
-    child = subprocess.Popen(command, env=env)
+def create_owned_session(config, sessions, model, prompt, resume, facet, registry, env,
+                         previous_record=None):
+    """Start without attaching, capture the CLI's exact session ID, then return strict attach argv."""
+    command = polytoken_command(config, sessions, model, prompt, resume, facet)
+    if "--" in command:
+        command.insert(command.index("--"), "--no-attach")
+    else:
+        command.append("--no-attach")
     try:
-        return child.wait()
+        result = subprocess.run(command, env=env, stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=120, check=True)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError("Polytoken could not start the requested session") from error
+    matches = re.findall(r"(?m)^\s*session_id=([A-Za-z0-9._][A-Za-z0-9._-]*)\s+port=[0-9]+\s*$", result.stdout)
+    if not matches:
+        matches = re.findall(r"(?m)^\s*(?:Session ID:|session_id[=:]\s*)?([A-Za-z0-9._][A-Za-z0-9._-]*)\s*$", result.stdout)
+    identifier = matches[-1] if len(matches) == 1 else None
+    if identifier is None:
+        raise RuntimeError("Polytoken did not report one exact session ID; daemon left running")
+    session_id(identifier)
+    record = daemon_record(registry, identifier) if registry else None
+    if not isinstance(record, dict) or record.get("session_id") != identifier:
+        raise RuntimeError("Polytoken session identity could not be corroborated; daemon left running")
+    if previous_record is not None and record.get("pid") == previous_record.get("pid"):
+        raise RuntimeError("Polytoken continued a daemon that was not newly owned; it was left running")
+    return identifier, attach_command(sessions, config, identifier), record
+
+
+def wait_for_tui(command, env, supervise=None, after_exit=None):
+    child = subprocess.Popen(command, env=env)
+    stop = threading.Event()
+    watcher = None
+    if supervise is not None:
+        watcher = threading.Thread(target=supervise, args=(child, stop), daemon=True)
+        watcher.start()
+    normal_exit = False
+    try:
+        result = child.wait()
+        normal_exit = True
+        return result
     except BaseException:
         try:
             child.terminate()
@@ -116,20 +152,53 @@ def wait_for_tui(command, env):
             child.kill()
             child.wait()
         raise
+    finally:
+        stop.set()
+        if watcher is not None:
+            watcher.join(timeout=2)
+        if normal_exit and after_exit is not None:
+            after_exit()
 
 
 @termination_cleanup()
 def run(config, model, prompt, resume=None, sessions=None, storage=None,
-        launch_config=None, facet=None):
+        launch_config=None, facet=None, reap_owned_on_exit=False):
     if resume is not None:
         session_id(resume)
-    # Outside hc, use native Polytoken with no reporter or registry changes.
+    # The opt-in manual-session path pins native history and reaps only a newly
+    # corroborated daemon. Integrations retain the default native lifecycle.
     if not os.environ.get("HC_TERMINAL_ID"):
-        return wait_for_tui(polytoken_command(config, sessions, model, prompt, resume, facet),
-                            dict(os.environ))
+        if not reap_owned_on_exit:
+            return wait_for_tui(polytoken_command(config, sessions, model, prompt, resume, facet),
+                                dict(os.environ))
+        settings = launchconfig.load(launch_config)
+        mode, directory = launchconfig.resolve_selection(
+            sessions, storage, settings, resume=sessions is None and resume is not None)
+        if mode == "disposable":
+            mode, directory = launchconfig.resolve_selection(
+                sessions, "native", settings, resume=resume is not None)
+        effective = launchconfig.merged_environment(settings, dict(os.environ))
+        launchconfig.validate_native_roots(mode, effective, dict(os.environ))
+        registry = directory or (launchconfig.native_registry(effective) if mode == "native" else None)
+        if not registry:
+            raise ValueError("owned-session cleanup requires a pinned session registry")
+        live_before = daemon_record(registry, resume) if resume is not None else None
+        if resume is not None and isinstance(live_before, dict) and not daemon_process_gone(live_before):
+            return wait_for_tui(polytoken_command(config, directory, model, prompt, resume, facet),
+                                effective)
+        identifier, attach, record = create_owned_session(
+            config, directory, model, prompt, resume, facet, registry, effective,
+            previous_record=live_before)
+        try:
+            return wait_for_tui(attach, effective)
+        finally:
+            reap_owned_session(identifier, registry)
     settings = launchconfig.load(launch_config)
     mode, sessions = launchconfig.resolve_selection(
         sessions, storage, settings, resume=sessions is None and resume is not None)
+    if reap_owned_on_exit and mode == "disposable":
+        mode, sessions = launchconfig.resolve_selection(
+            sessions, "native", settings, resume=resume is not None)
     effective = launchconfig.merged_environment(settings, dict(os.environ))
     launchconfig.validate_native_roots(mode, effective, dict(os.environ))
     root = None
@@ -145,19 +214,30 @@ def run(config, model, prompt, resume=None, sessions=None, storage=None,
         registry = launchconfig.native_registry(effective)
     env = reporter_environment(effective, registry)
     mark_terminal(["polytoken.managed=1"])
-    if resume is not None:
-        # The exact continuation is known at creation: bind session and
-        # registry labels before any callback can arrive.
-        mark_terminal([f"polytoken.session={resume}",
-                       f"polytoken.sessions_dir={registry or ''}"])
-        supervise = None
-    else:
-        supervise = bind_new_session_identity(registry or "")
+    ownership = {} if reap_owned_on_exit else None
+    command = polytoken_command(config, sessions, model, prompt, resume, facet)
+    if reap_owned_on_exit:
+        prior = daemon_record(registry, resume) if resume is not None and registry else None
+        if prior is not None and not daemon_process_gone(prior):
+            # A live-before continuation may belong to another terminal; never reap it.
+            ownership["session"] = None
+            mark_terminal([f"polytoken.session={resume}", f"polytoken.sessions_dir={registry or ''}"])
+        else:
+            identifier, command, _ = create_owned_session(
+                config, sessions, model, prompt, resume, facet, registry or "", env,
+                previous_record=prior)
+            ownership["session"] = identifier
+            mark_terminal([f"polytoken.session={identifier}",
+                           f"polytoken.sessions_dir={registry or ''}"])
+    elif resume is not None:
+        mark_terminal([f"polytoken.session={resume}", f"polytoken.sessions_dir={registry or ''}"])
     try:
         with terminal_output() as sink:
-            return run_proxy(polytoken_command(config, sessions, model, prompt, resume, facet),
-                             env, SerializedOutput(sink), supervise=supervise)
+            result = run_proxy(command, env, SerializedOutput(sink))
+        return result
     finally:
+        if reap_owned_on_exit:
+            reap_owned_session(ownership.get("session"), registry or "")
         if root is not None:
             ignore_termination()
             cleanup_registry(root, env)
@@ -385,7 +465,25 @@ def _session_id_from_tree(root_pid, rows, registry):
 IDENTITY_BIND_SECONDS = 30.0
 
 
-def bind_new_session_identity(registry):
+def reap_owned_session(identifier, registry):
+    """Reap one session only after exact identity was bound to this TUI."""
+    if identifier is None:
+        return
+    record = daemon_record(registry, identifier)
+    if not isinstance(record, dict) or record.get("session_id") != identifier:
+        print("polytoken-herdr: owned-session identity is uncertain; daemon left running",
+              file=sys.stderr)
+        return
+    try:
+        subprocess.run(["polytoken", "reap", "--force", identifier,
+                        "--sessions-dir", str(registry)],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=20, check=True)
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"polytoken-herdr: exact session reap failed: {error}", file=sys.stderr)
+
+
+def bind_new_session_identity(registry, ownership=None):
     """Supervise a managed new-session TUI and bind its exact session labels.
 
     The binding uses only this adapter's own process tree as the hint surface
@@ -399,6 +497,8 @@ def bind_new_session_identity(registry):
         while time.monotonic() < deadline and not stop.is_set():
             identifier = _session_id_from_tree(child.pid, _process_table(), registry)
             if identifier is not None:
+                if ownership is not None:
+                    ownership["session"] = identifier
                 mark_terminal([f"polytoken.session={identifier}",
                                f"polytoken.sessions_dir={registry}"])
                 return

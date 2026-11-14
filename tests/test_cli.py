@@ -48,6 +48,22 @@ class CliTests(unittest.TestCase):
             self.assertEqual(cli.main(), 0)
             run.assert_called_once_with(None, None, None, None, None, "native", None, None)
 
+    def test_run_opt_in_forwards_owned_session_cleanup_flag(self):
+        with patch.object(sys, "argv", ["polytoken-herdr", "run", "--global",
+                                        "--reap-owned-on-exit"]), \
+             patch.object(cli, "run", return_value=0) as run:
+            self.assertEqual(cli.main(), 0)
+            run.assert_called_once_with(None, None, None, None, None, None, None, None,
+                                        reap_owned_on_exit=True)
+
+    def test_start_opt_in_forwards_owned_session_cleanup_flag(self):
+        with patch.object(sys, "argv", ["polytoken-herdr", "start", "--global",
+                                        "--reap-owned-on-exit"]), \
+             patch.object(cli, "start_terminal", return_value={"terminal": "t1", "session": None,
+                                                                  "created": True}) as start:
+            self.assertEqual(cli.main(), 0)
+            self.assertTrue(start.call_args.kwargs["reap_owned_on_exit"])
+
     def test_launch_validates_storage_before_spawning_and_forwards_the_selection(self):
         with patch.object(sys, "argv", ["polytoken-herdr", "launch", "--global",
                                         "--name", "worker", "--storage", "native"]), \

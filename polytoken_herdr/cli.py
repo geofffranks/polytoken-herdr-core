@@ -49,6 +49,9 @@ def main():
                              help="Override the configured storage mode for this session")
         command.add_argument("--sessions-dir", help="Use a caller-owned native registry; it will not be reaped")
         command.add_argument("--launch-config", help="Explicit operator launch.json path for this child")
+        if name in ("run", "start"):
+            command.add_argument("--reap-owned-on-exit", action="store_true",
+                                 help="Reap only a session owned by this TUI when it exits normally")
         if name == "launch":
             command.add_argument("--name", required=True)
             command.add_argument("--cwd", default=".")
@@ -83,6 +86,8 @@ def main():
     start.add_argument("--facet")
     start.add_argument("--continue", dest="resume", metavar="SESSION_ID",
                        help="Resume one exact stored session in the background terminal")
+    start.add_argument("--reap-owned-on-exit", action="store_true",
+                       help="Reap only a session owned by this TUI when it exits normally")
     start.add_argument("--storage", choices=("disposable", "native", "explicit"))
     start.add_argument("--sessions-dir")
     start.add_argument("--launch-config")
@@ -136,8 +141,11 @@ def main():
                                                   args.model, args.prompt, mode, directory,
                                                   args.launch_config, facet=args.facet))
         if args.command == "run":
-            return run(args.config, args.model, args.prompt, args.resume, args.sessions_dir,
-                       args.storage, args.launch_config, args.facet)
+            positional = (args.config, args.model, args.prompt, args.resume, args.sessions_dir,
+                          args.storage, args.launch_config, args.facet)
+            if args.reap_owned_on_exit:
+                return run(*positional, reap_owned_on_exit=True)
+            return run(*positional)
         if args.command == "attach":
             return run_attach(args.session, args.config, args.sessions_dir, args.launch_config)
         if args.command == "view":
@@ -148,7 +156,8 @@ def main():
             document = start_terminal(args.cwd, args.config, args.model, args.prompt,
                                       args.storage, args.sessions_dir, args.launch_config,
                                       args.name, args.label, args.wait_ready,
-                                      args.resume, args.facet)
+                                      args.resume, args.facet,
+                                      reap_owned_on_exit=args.reap_owned_on_exit)
         else:
             record, ended = close_view(args.terminal, args.session)
             if args.json:

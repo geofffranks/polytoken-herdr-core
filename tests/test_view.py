@@ -305,13 +305,14 @@ class StartTerminalTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 start_terminal(config=None, resume="abc", facet="plan")
 
-    def test_resume_reuses_a_live_managed_terminal(self):
+    def test_resume_reuses_a_live_managed_terminal_even_with_owned_cleanup_opt_in(self):
         existing = record("t5", labels={"polytoken.session": "stored.1",
                                         "polytoken.managed": "1",
                                         "polytoken.sessions_dir": "/r"})
         fake = FakeHc({"terminals": [{"address": "t5", "state": "live"}]}, existing)
         with patch.object(view, "hc", fake):
-            document = start_terminal(config=None, resume="stored.1", sessions_dir="/r")
+            document = start_terminal(config=None, resume="stored.1", sessions_dir="/r",
+                                      reap_owned_on_exit=True)
         self.assertEqual(fake.calls_of("run"), [])
         self.assertFalse(document["created"])
         self.assertEqual(document["terminal"], "t5")
@@ -339,6 +340,37 @@ class StartTerminalTests(unittest.TestCase):
                          run_call[run_call.index("--storage"):][:8])
         self.assertTrue(document["created"])
         self.assertEqual(document["sessions_dir"], "/r/sessions")
+
+    def test_owned_cleanup_flag_reaches_inner_run_argv_for_new_session(self):
+        fake = FakeHc({"address": "t7"}, record("t7"))
+        with patch.object(view, "hc", fake):
+            start_terminal(config=None, reap_owned_on_exit=True)
+        run_call = fake.calls_of("run")[0]
+        self.assertIn("--reap-owned-on-exit", run_call)
+
+    def test_owned_cleanup_flag_reaches_inner_run_argv_for_continuation(self):
+        fake = FakeHc({"terminals": []}, {"terminals": []},
+                      {"address": "t7"}, record("t7"))
+        with patch.object(view, "hc", fake):
+            start_terminal(config=None, resume="stored.1", reap_owned_on_exit=True)
+        run_call = fake.calls_of("run")[0]
+        self.assertIn("--reap-owned-on-exit", run_call)
+        self.assertIn("--continue", run_call)
+
+    def test_owned_cleanup_upgrades_disposable_storage_before_labels_and_child_flags(self):
+        fake = FakeHc({"address": "t7"}, record("t7"))
+        with tempfile.TemporaryDirectory() as root:
+            home = str(Path(root).resolve())
+            with patch.dict(os.environ, {"HOME": home,
+                                         "XDG_DATA_HOME": str(Path(home) / ".local" / "share")},
+                            clear=False), patch.object(view, "hc", fake):
+                document = start_terminal(config=None, reap_owned_on_exit=True)
+        derived = str(Path(home) / ".local" / "share" / "polytoken" / "sessions")
+        run_call = fake.calls_of("run")[0]
+        self.assertEqual(document["sessions_dir"], derived)
+        self.assertIn(f"polytoken.sessions_dir={derived}", run_call)
+        self.assertIn("--storage", run_call)
+        self.assertEqual(run_call[run_call.index("--storage") + 1], "native")
 
     def test_native_selection_is_validated_from_the_caller_environment(self):
         fake = FakeHc({"address": "t7"}, record("t7"))
