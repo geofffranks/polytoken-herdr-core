@@ -62,6 +62,24 @@ class SerializedOutputTests(unittest.TestCase):
         self.assertEqual(sink.getvalue(),
                          b"\x1b]7501;state=working:app=polytoken\x1b\\screen\x1b]7501;state=clear\x1b\\")
 
+    def test_finish_restores_saved_title_after_status_clear(self):
+        sink = io.BytesIO()
+        output = SerializedOutput(sink)
+        from unittest.mock import patch
+        import subprocess
+        with patch('polytoken_herdr.stream.subprocess.run', return_value=subprocess.CompletedProcess([], 0, '{"title":"shell-title"}')):
+            output.start({'HC_TERMINAL_ID': 't1'})
+        tui_title = b"\x1b]0;Polytoken session\x1b\\"
+        output.feed(tui_title)
+        output.feed(b"\x1b]7501;state=idle:app=polytoken\x1b\\")
+        output.feed(b"\x1b]7501;state=clear\x1b\\")
+        output.finish()
+        self.assertEqual(sink.getvalue(),
+                         tui_title
+                         + b"\x1b]7501;state=idle:app=polytoken\x1b\\"
+                         + b"\x1b]7501;state=clear\x1b\\"
+                         + b"\x1b]7501;state=clear\x1b\\\x1b]0;shell-title\x1b\\")
+
 
 class ReporterFinishTests(unittest.TestCase):
     def test_release_waiting_on_incomplete_tui_sequence_is_emitted_on_finish(self):

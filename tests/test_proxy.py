@@ -14,6 +14,12 @@ from polytoken_herdr.stream import SerializedOutput
 
 
 class ProxyTests(unittest.TestCase):
+    def setUp(self):
+        # These tests own child PTYs, not the harness's live hc terminal.
+        self.environment = patch.dict(os.environ, {"HC_TERMINAL_ID": ""})
+        self.environment.start()
+        self.addCleanup(self.environment.stop)
+
     def test_child_has_controlling_terminal_and_exit_code_is_preserved(self):
         sink = io.BytesIO()
         command = [sys.executable, "-c", "import os; f=os.open('/dev/tty',os.O_RDWR); print('PTY_OK', flush=True); os.close(f); raise SystemExit(7)"]
@@ -74,8 +80,9 @@ class ProxyTests(unittest.TestCase):
 
             def write(self, data):
                 count = super().write(data)
-                if self.child_pid is None and b"\n" in self.getvalue():
-                    self.child_pid = int(self.getvalue().strip())
+                captured = self.getvalue().split(b"\x1b[22;0t", 1)[-1]
+                if self.child_pid is None and b"\n" in captured:
+                    self.child_pid = int(captured.splitlines()[0])
                     os.kill(os.getpid(), signal.SIGTERM)
                 return count
 

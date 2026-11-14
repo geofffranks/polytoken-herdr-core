@@ -248,6 +248,7 @@ class LauncherTests(unittest.TestCase):
             config = write_config(home, {"storage": {"mode": "native"}})
             derived = str(home / ".local" / "share" / "polytoken" / "sessions")
             with patch.dict(os.environ, {"HC_TERMINAL_ID": "t9", "HOME": str(home),
+                                         "XDG_DATA_HOME": str(home / ".local" / "share"),
                                          "POLYTOKEN_HERDR_LAUNCH_CONFIG": config}), \
                  patch("polytoken_herdr.launcher.tempfile.mkdtemp") as temporary, \
                  patch("polytoken_herdr.launcher.terminal_output"), \
@@ -319,6 +320,7 @@ class LauncherTests(unittest.TestCase):
                 "storage": {"mode": "native"},
                 "environment": {"XDG_DATA_HOME": str(home / "elsewhere")}})
             with patch.dict(os.environ, {"HC_TERMINAL_ID": "t9", "HOME": str(home),
+                                         "XDG_DATA_HOME": str(home / ".local" / "share"),
                                          "POLYTOKEN_HERDR_LAUNCH_CONFIG": config}), \
                  patch("polytoken_herdr.launcher.tempfile.mkdtemp") as temporary, \
                  patch("polytoken_herdr.launcher.run_proxy") as wait:
@@ -352,10 +354,12 @@ class LauncherTests(unittest.TestCase):
             home.mkdir()
             config = write_config(home, {"storage": {"mode": "native"}})
             with patch.dict(os.environ, {"HC_TERMINAL_ID": "t9", "HOME": str(home),
+                                         "XDG_DATA_HOME": str(home / ".local" / "share"),
                                          "POLYTOKEN_HERDR_LAUNCH_CONFIG": config}):
                 mode, directory = launch_selection(None, None)
                 child_flags = launch_command("worker", ".", None, None, None, mode, directory)
             with patch.dict(os.environ, {"HC_TERMINAL_ID": "t9", "HOME": str(home),
+                                         "XDG_DATA_HOME": str(home / ".local" / "share"),
                                          "POLYTOKEN_HERDR_LAUNCH_CONFIG": config}), \
                  patch("polytoken_herdr.launcher.terminal_output"), \
                  patch("polytoken_herdr.launcher.run_proxy", return_value=0) as wait, \
@@ -363,6 +367,7 @@ class LauncherTests(unittest.TestCase):
                 run(None, None, None)
                 direct = (wait.call_args.args[0], dict(wait.call_args.args[1]))
             with patch.dict(os.environ, {"HC_TERMINAL_ID": "t9", "HOME": str(home),
+                                         "XDG_DATA_HOME": str(home / ".local" / "share"),
                                          "POLYTOKEN_HERDR_LAUNCH_CONFIG": config}), \
                  patch("polytoken_herdr.launcher.terminal_output"), \
                  patch("polytoken_herdr.launcher.run_proxy", return_value=0) as wait, \

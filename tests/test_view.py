@@ -344,7 +344,9 @@ class StartTerminalTests(unittest.TestCase):
         fake = FakeHc({"address": "t7"}, record("t7"))
         with tempfile.TemporaryDirectory() as root:
             home = str(Path(root).resolve())
-            with patch.dict(os.environ, {"HC_TERMINAL_ID": "", "HOME": home}, clear=False), \
+            with patch.dict(os.environ, {"HC_TERMINAL_ID": "", "HOME": home,
+                                        "XDG_DATA_HOME": str(Path(home) / ".local" / "share")},
+                           clear=False), \
                  patch.object(view, "hc", fake):
                 document = start_terminal(config=None, storage="native")
         derived = str(Path(home) / ".local" / "share" / "polytoken" / "sessions")
@@ -357,7 +359,9 @@ class StartTerminalTests(unittest.TestCase):
                       {"address": "t7"}, record("t7"))
         with tempfile.TemporaryDirectory() as root:
             home = str(Path(root).resolve())
-            with patch.dict(os.environ, {"HOME": home}, clear=False), \
+            with patch.dict(os.environ, {"HOME": home,
+                                        "XDG_DATA_HOME": str(Path(home) / ".local" / "share")},
+                           clear=False), \
                  patch.object(view, "hc", fake):
                 document = start_terminal(config=None, resume="stored.1",
                                           storage="native")
@@ -434,7 +438,10 @@ class AttachCommandTests(unittest.TestCase):
         from polytoken_herdr import launcher
         with tempfile.TemporaryDirectory() as root:
             home = str(Path(root).resolve())
-            with patch.dict(os.environ, {"HC_TERMINAL_ID": "t9", "HOME": home}, clear=False), \
+            with patch.dict(os.environ, {"HC_TERMINAL_ID": "t9", "HOME": home,
+                                        "XDG_DATA_HOME": str(Path(home) / ".local" / "share"),
+                                        "POLYTOKEN_HERDR_LAUNCH_CONFIG": "/nonexistent/launch.json"},
+                           clear=False), \
                  patch.object(launcher, "terminal_output"), \
                  patch.object(launcher, "run_proxy", return_value=0) as proxy, \
                  patch.object(launcher, "cleanup_registry") as cleanup:

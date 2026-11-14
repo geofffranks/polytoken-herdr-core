@@ -36,6 +36,7 @@ def run_proxy(command, env, output, input_fd=0, supervise=None):
     try:
         signal.signal(signal.SIGWINCH, resize)
         resize()
+        output.start(env)
         helper = str(Path(__file__).with_name("pty_child.py").resolve())
         child = subprocess.Popen([sys.executable, helper, *command], env=env,
                                  stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
