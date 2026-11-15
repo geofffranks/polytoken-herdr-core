@@ -44,41 +44,43 @@ with unchanged_default(), tempfile.TemporaryDirectory(prefix='ph-owned-') as dir
         assert record.get('status')=={'app':'polytoken','state':'idle'}, (record.get('status'), hc('read','owned-probe').stdout[-3000:])
         identifier=record['labels']['polytoken.session']
         hc('send','owned-probe','/detach','--if','idle')
-        # Public liveness listing is the actual acceptance check; stop the shell
-        # only after exact-session disappearance, never use default-registry reap.
         import time
+        def rows():
+            result=subprocess.run(['polytoken','sessions','--all','--sessions-dir',str(root/'sessions'),'--format','json'],env=env,capture_output=True,text=True,timeout=10,check=True)
+            return json.loads(result.stdout)
         deadline=time.monotonic()+15
         while True:
-            result=subprocess.run(['polytoken','sessions','--all','--sessions-dir',str(root/'sessions'),'--format','json'],env=env,capture_output=True,text=True,timeout=10,check=True)
-            rows=json.loads(result.stdout)
-            if not any(r['session_id']==identifier and r.get('is_live') for r in rows):break
-            if time.monotonic()>deadline:raise AssertionError('owned daemon remained live after TUI detach')
+            current=json.loads(hc('get','owned-probe','--json').stdout)
+            if current.get('foreground', {}).get('pid') == current.get('pid'):
+                break
+            if time.monotonic()>deadline:
+                raise AssertionError(('/detach did not exit the TUI', hc('read','owned-probe').stdout[-2000:]))
             time.sleep(.1)
-        assert any(r['session_id']==identifier for r in rows),'retained history missing'
-        print('PASS: exact owned daemon stopped after TUI detach; history retained',identifier)
+        assert any(r['session_id']==identifier and r.get('is_live') for r in rows()),'/detach stopped daemon'
+        print('PASS: /detach leaves the daemon live',identifier)
 
-        # Continue that stopped session through a second owned TUI. The exact
-        # no-attach result must identify the newly started daemon, which is
-        # then strictly attached and reaped on ordinary detach.
+        # Continue the already-live session, then close its managed terminal.
         hc('run','--bg','--name','owned-continue-probe','--cwd',str(root),'/bin/sh')
         continued=[sys.executable,str(ROOT/'polytoken_herdr/entry.py'),'run','--global',
                    '--sessions-dir',str(root/'sessions'),'--storage','explicit',
                    '--reap-owned-on-exit','--continue',identifier]
         hc('send','owned-continue-probe',shlex.join(continued))
-        hc('wait','owned-continue-probe','--timeout','15')
-        continued_record=json.loads(hc('get','owned-continue-probe','--json').stdout)
-        assert continued_record.get('status')=={'app':'polytoken','state':'idle'},continued_record.get('status')
-        assert continued_record['labels']['polytoken.session']==identifier
-        hc('send','owned-continue-probe','/detach','--if','idle')
-        deadline=time.monotonic()+15
+        deadline=time.monotonic()+20
         while True:
-            result=subprocess.run(['polytoken','sessions','--all','--sessions-dir',str(root/'sessions'),'--format','json'],env=env,capture_output=True,text=True,timeout=10,check=True)
-            rows=json.loads(result.stdout)
-            if not any(r['session_id']==identifier and r.get('is_live') for r in rows):break
-            if time.monotonic()>deadline:raise AssertionError('continued owned daemon remained live after TUI detach')
+            continued_record=json.loads(hc('get','owned-continue-probe','--json').stdout)
+            if continued_record.get('status')=={'app':'polytoken','state':'idle'}:
+                break
+            if time.monotonic()>deadline:
+                raise AssertionError(('continuation not ready', continued_record, hc('read','owned-continue-probe').stdout[-2000:]))
             time.sleep(.1)
-        assert any(r['session_id']==identifier for r in rows),'continued history missing'
-        print('PASS: stopped continuation daemon stopped after TUI detach; history retained',identifier)
+        assert continued_record['labels']['polytoken.session']==identifier
+        hc('kill','owned-continue-probe')
+        deadline=time.monotonic()+15
+        while any(r['session_id']==identifier and r.get('is_live') for r in rows()):
+            if time.monotonic()>deadline:raise AssertionError('continued daemon remained live after terminal close')
+            time.sleep(.1)
+        assert any(r['session_id']==identifier for r in rows()),'continued history missing'
+        print('PASS: terminal close stopped continued daemon; history retained',identifier)
     finally:
         hc('kill','owned-probe',check=False)
         shutdown_registry(root/'sessions',env)

@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+from urllib.request import ProxyHandler, Request, build_opener
 
 from .report import polytoken_command, session_id
 from .reporter import reporter_environment
@@ -82,7 +83,7 @@ def ignore_termination():
 
 
 @contextmanager
-def termination_cleanup():
+def termination_cleanup(on_termination=None, defer=None):
     signals = (signal.SIGTERM, signal.SIGHUP)
     previous = {number: signal.getsignal(number) for number in signals}
 
@@ -90,6 +91,10 @@ def termination_cleanup():
         # A repeated graceful termination must not interrupt registry cleanup.
         for item in signals:
             signal.signal(item, signal.SIG_IGN)
+        if on_termination is not None:
+            on_termination()
+        if defer is not None and defer(number):
+            return
         raise SystemExit(128 + number)
 
     try:
@@ -101,8 +106,7 @@ def termination_cleanup():
             signal.signal(number, handler)
 
 
-def create_owned_session(config, sessions, model, prompt, resume, facet, registry, env,
-                         previous_record=None):
+def create_owned_session(config, sessions, model, prompt, resume, facet, registry, env):
     """Start without attaching, capture the CLI's exact session ID, then return strict attach argv."""
     command = polytoken_command(config, sessions, model, prompt, resume, facet)
     if "--" in command:
@@ -114,19 +118,16 @@ def create_owned_session(config, sessions, model, prompt, resume, facet, registr
                                 capture_output=True, text=True, timeout=120, check=True)
     except (OSError, subprocess.SubprocessError) as error:
         raise RuntimeError("Polytoken could not start the requested session") from error
-    matches = re.findall(r"(?m)^\s*session_id=([A-Za-z0-9._][A-Za-z0-9._-]*)\s+port=[0-9]+\s*$", result.stdout)
-    if not matches:
-        matches = re.findall(r"(?m)^\s*(?:Session ID:|session_id[=:]\s*)?([A-Za-z0-9._][A-Za-z0-9._-]*)\s*$", result.stdout)
-    identifier = matches[-1] if len(matches) == 1 else None
-    if identifier is None:
-        raise RuntimeError("Polytoken did not report one exact session ID; daemon left running")
+    matches = re.findall(r"(?m)^\s*session_id=([A-Za-z0-9._][A-Za-z0-9._-]*)\s+port=([0-9]+)\s*$", result.stdout)
+    if len(matches) != 1:
+        raise RuntimeError("Polytoken did not report one exact session and port; daemon left running")
+    identifier, reported_port = matches[0]
     session_id(identifier)
     record = daemon_record(registry, identifier) if registry else None
-    if not isinstance(record, dict) or record.get("session_id") != identifier:
+    if not isinstance(record, dict) or record.get("session_id") != identifier or record.get("port") != int(reported_port):
         raise RuntimeError("Polytoken session identity could not be corroborated; daemon left running")
-    if previous_record is not None and record.get("pid") == previous_record.get("pid"):
-        raise RuntimeError("Polytoken continued a daemon that was not newly owned; it was left running")
-    return identifier, attach_command(sessions, config, identifier), record
+    ownership = capture_owned_daemon(record, identifier)
+    return identifier, attach_command(sessions, config, identifier), ownership
 
 
 def wait_for_tui(command, env, supervise=None, after_exit=None):
@@ -160,13 +161,27 @@ def wait_for_tui(command, env, supervise=None, after_exit=None):
             after_exit()
 
 
-@termination_cleanup()
 def run(config, model, prompt, resume=None, sessions=None, storage=None,
         launch_config=None, facet=None, reap_owned_on_exit=False):
+    state = {"terminated": False, "starting": False, "signal": None}
+    def mark_terminated():
+        state["terminated"] = True
+    def defer_start(number):
+        if state["starting"]:
+            state["signal"] = number
+            return True
+        return False
+    with termination_cleanup(mark_terminated, defer_start):
+        return _run(config, model, prompt, resume, sessions, storage, launch_config,
+                    facet, reap_owned_on_exit, state)
+
+
+def _run(config, model, prompt, resume, sessions, storage, launch_config, facet,
+         reap_owned_on_exit, state):
     if resume is not None:
         session_id(resume)
-    # The opt-in manual-session path pins native history and reaps only a newly
-    # corroborated daemon. Integrations retain the default native lifecycle.
+    # Manual sessions preserve native history and stop their associated daemon
+    # on terminal termination. Normal TUI exit retains native quit/detach behavior.
     if not os.environ.get("HC_TERMINAL_ID"):
         if not reap_owned_on_exit:
             return wait_for_tui(polytoken_command(config, sessions, model, prompt, resume, facet),
@@ -182,17 +197,19 @@ def run(config, model, prompt, resume=None, sessions=None, storage=None,
         registry = directory or (launchconfig.native_registry(effective) if mode == "native" else None)
         if not registry:
             raise ValueError("owned-session cleanup requires a pinned session registry")
-        live_before = daemon_record(registry, resume) if resume is not None else None
-        if resume is not None and isinstance(live_before, dict) and not daemon_process_gone(live_before):
-            return wait_for_tui(polytoken_command(config, directory, model, prompt, resume, facet),
-                                effective)
-        identifier, attach, record = create_owned_session(
-            config, directory, model, prompt, resume, facet, registry, effective,
-            previous_record=live_before)
+        owned_daemon = None
         try:
+            state["starting"] = True
+            identifier, attach, owned_daemon = create_owned_session(
+                config, directory, model, prompt, resume, facet, registry, effective)
+            state["starting"] = False
+            if state["terminated"]:
+                raise SystemExit(128 + state["signal"])
             return wait_for_tui(attach, effective)
         finally:
-            reap_owned_session(identifier, registry)
+            state["starting"] = False
+            if state["terminated"]:
+                reap_owned_session(owned_daemon)
     settings = launchconfig.load(launch_config)
     mode, sessions = launchconfig.resolve_selection(
         sessions, storage, settings, resume=sessions is None and resume is not None)
@@ -216,28 +233,26 @@ def run(config, model, prompt, resume=None, sessions=None, storage=None,
     mark_terminal(["polytoken.managed=1"])
     ownership = {} if reap_owned_on_exit else None
     command = polytoken_command(config, sessions, model, prompt, resume, facet)
-    if reap_owned_on_exit:
-        prior = daemon_record(registry, resume) if resume is not None and registry else None
-        if prior is not None and not daemon_process_gone(prior):
-            # A live-before continuation may belong to another terminal; never reap it.
-            ownership["session"] = None
-            mark_terminal([f"polytoken.session={resume}", f"polytoken.sessions_dir={registry or ''}"])
-        else:
-            identifier, command, _ = create_owned_session(
-                config, sessions, model, prompt, resume, facet, registry or "", env,
-                previous_record=prior)
-            ownership["session"] = identifier
+    try:
+        if reap_owned_on_exit:
+            state["starting"] = True
+            identifier, command, owned_daemon = create_owned_session(
+                config, sessions, model, prompt, resume, facet, registry or "", env)
+            ownership["daemon"] = owned_daemon
+            state["starting"] = False
+            if state["terminated"]:
+                raise SystemExit(128 + state["signal"])
             mark_terminal([f"polytoken.session={identifier}",
                            f"polytoken.sessions_dir={registry or ''}"])
-    elif resume is not None:
-        mark_terminal([f"polytoken.session={resume}", f"polytoken.sessions_dir={registry or ''}"])
-    try:
+        elif resume is not None:
+            mark_terminal([f"polytoken.session={resume}", f"polytoken.sessions_dir={registry or ''}"])
         with terminal_output() as sink:
             result = run_proxy(command, env, SerializedOutput(sink))
         return result
     finally:
-        if reap_owned_on_exit:
-            reap_owned_session(ownership.get("session"), registry or "")
+        state["starting"] = False
+        if reap_owned_on_exit and state["terminated"]:
+            reap_owned_session(ownership.get("daemon"))
         if root is not None:
             ignore_termination()
             cleanup_registry(root, env)
@@ -465,22 +480,39 @@ def _session_id_from_tree(root_pid, rows, registry):
 IDENTITY_BIND_SECONDS = 30.0
 
 
-def reap_owned_session(identifier, registry):
-    """Reap one session only after exact identity was bound to this TUI."""
-    if identifier is None:
-        return
-    record = daemon_record(registry, identifier)
-    if not isinstance(record, dict) or record.get("session_id") != identifier:
-        print("polytoken-herdr: owned-session identity is uncertain; daemon left running",
-              file=sys.stderr)
-        return
+def capture_owned_daemon(record, identifier):
+    """Capture the original daemon's credential before the session can be resumed."""
     try:
-        subprocess.run(["polytoken", "reap", "--force", identifier,
-                        "--sessions-dir", str(registry)],
-                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, timeout=20, check=True)
-    except (OSError, subprocess.SubprocessError) as error:
-        print(f"polytoken-herdr: exact session reap failed: {error}", file=sys.stderr)
+        pid, port = record["pid"], record["port"]
+        if type(pid) is not int or pid <= 1 or type(port) is not int or not 0 < port < 65536:
+            raise ValueError("invalid daemon record")
+        credential = json.loads(Path(record["credential_file_path"]).read_text())
+        token = credential["token"]
+        if not isinstance(token, str) or not token or not token.isascii() or any(ord(c) < 33 or ord(c) > 126 for c in token):
+            raise ValueError("invalid credential")
+        return identifier, pid, port, token
+    except (KeyError, OSError, ValueError, TypeError):
+        raise RuntimeError("Polytoken daemon credential unavailable; daemon left running") from None
+
+
+def reap_owned_session(ownership):
+    """Request shutdown using the original daemon's captured credential, never an ID lookup."""
+    if ownership is None:
+        return
+    identifier, pid, port, token = ownership
+    opener = build_opener(ProxyHandler({}))
+    address = f"http://127.0.0.1:{port}"
+    headers = {"Authorization": "Bearer " + token}
+    try:
+        with opener.open(Request(address + "/health", headers=headers), timeout=5) as response:
+            health = json.load(response)
+        if health.get("session_id") != identifier or health.get("pid") != pid:
+            raise ValueError("daemon identity changed")
+        with opener.open(Request(address + "/terminate", data=b"", headers=headers, method="POST"), timeout=5) as response:
+            if response.status != 200:
+                raise ValueError("shutdown was not accepted")
+    except (OSError, ValueError, TypeError, AttributeError):
+        print("polytoken-herdr: owned daemon shutdown could not be confirmed; daemon may remain running", file=sys.stderr)
 
 
 def bind_new_session_identity(registry, ownership=None):

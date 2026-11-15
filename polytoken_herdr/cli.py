@@ -51,7 +51,7 @@ def main():
         command.add_argument("--launch-config", help="Explicit operator launch.json path for this child")
         if name in ("run", "start"):
             command.add_argument("--reap-owned-on-exit", action="store_true",
-                                 help="Reap only a session owned by this TUI when it exits normally")
+                                 help="Stop the associated daemon when this terminal is terminated; normal detach keeps it running")
         if name == "launch":
             command.add_argument("--name", required=True)
             command.add_argument("--cwd", default=".")
@@ -87,7 +87,7 @@ def main():
     start.add_argument("--continue", dest="resume", metavar="SESSION_ID",
                        help="Resume one exact stored session in the background terminal")
     start.add_argument("--reap-owned-on-exit", action="store_true",
-                       help="Reap only a session owned by this TUI when it exits normally")
+                       help="Stop the associated daemon when this terminal is terminated; normal detach keeps it running")
     start.add_argument("--storage", choices=("disposable", "native", "explicit"))
     start.add_argument("--sessions-dir")
     start.add_argument("--launch-config")

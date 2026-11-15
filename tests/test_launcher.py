@@ -45,30 +45,37 @@ class LauncherTests(unittest.TestCase):
             self.assertEqual(wait.call_args.args[0], ["polytoken", "new", "--model", "model", "--prompt", "hello"])
             self.assertEqual(wait.call_args.args[1], dict(os.environ))
 
-    def test_reap_owned_session_uses_exact_id_and_registry_and_keeps_history(self):
+    def test_owned_shutdown_uses_captured_credential_and_checks_health(self):
+        import io
+        import json
+        from unittest.mock import MagicMock
         from polytoken_herdr import launcher
         with tempfile.TemporaryDirectory() as root:
-            registry = Path(root) / "sessions"
-            session = registry / "owned-id"
-            session.mkdir(parents=True)
-            record = session / "record.json"
-            record.write_text('{"session_id":"owned-id","pid":123}')
-            with patch("polytoken_herdr.launcher.subprocess.run") as reap:
-                launcher.reap_owned_session("owned-id", str(registry))
-            self.assertEqual(reap.call_args.args[0], ["polytoken", "reap", "--force",
-                                                     "owned-id", "--sessions-dir", str(registry)])
-            self.assertTrue(record.exists())
+            credential = Path(root) / "credential.json"
+            credential.write_text(json.dumps({"token": "original-token"}))
+            owned = launcher.capture_owned_daemon({"pid": 123, "port": 4567,
+                                                   "credential_file_path": str(credential)}, "owned-id")
+            credential.write_text(json.dumps({"token": "replacement-token"}))
+            health = io.BytesIO(b'{"session_id":"owned-id","pid":123}')
+            shutdown = MagicMock(status=200)
+            opener = MagicMock()
+            opener.open.side_effect = [health, shutdown]
+            with patch.object(launcher, "build_opener", return_value=opener):
+                launcher.reap_owned_session(owned)
+            requests = [call.args[0] for call in opener.open.call_args_list]
+            self.assertEqual([r.full_url for r in requests], ["http://127.0.0.1:4567/health", "http://127.0.0.1:4567/terminate"])
+            self.assertEqual(requests[1].get_header("Authorization"), "Bearer original-token")
+            self.assertEqual(requests[1].get_method(), "POST")
 
-    def test_reap_owned_session_fails_safe_without_exact_record_identity(self):
+    def test_owned_shutdown_refuses_replacement_daemon(self):
+        import io
+        from unittest.mock import MagicMock
         from polytoken_herdr import launcher
-        with tempfile.TemporaryDirectory() as root:
-            registry = Path(root) / "sessions"
-            other = registry / "other-id"
-            other.mkdir(parents=True)
-            (other / "record.json").write_text('{"session_id":"other-id","pid":123}')
-            with patch("polytoken_herdr.launcher.subprocess.run") as reap:
-                launcher.reap_owned_session("requested-id", str(registry))
-            reap.assert_not_called()
+        opener = MagicMock()
+        opener.open.return_value = io.BytesIO(b'{"session_id":"owned-id","pid":456}')
+        with patch.object(launcher, "build_opener", return_value=opener):
+            launcher.reap_owned_session(("owned-id", 123, 4567, "original-token"))
+        self.assertEqual(opener.open.call_count, 1)
 
     def test_managed_run_passes_facet_and_marks_its_terminal(self):
         with tempfile.TemporaryDirectory() as root, \
@@ -235,20 +242,15 @@ class LauncherTests(unittest.TestCase):
         self.assertIn(["polytoken.session=0g01x-new",
                        f"polytoken.sessions_dir={registry}"], marked)
 
-    def test_opted_in_managed_live_resume_never_reaps_preexisting_daemon(self):
-        record = {"session_id": "preexisting", "pid": os.getpid()}
+    def test_continued_live_session_is_not_stopped_on_normal_detach(self):
         with patch.dict(os.environ, {"HC_TERMINAL_ID": "t99", "HOME": "/tmp"}, clear=True), \
              patch("polytoken_herdr.launcher.terminal_output"), \
-             patch("polytoken_herdr.launcher.daemon_record", return_value=record), \
-             patch("polytoken_herdr.launcher.run_proxy", return_value=0) as proxy, \
+             patch("polytoken_herdr.launcher.run_proxy", return_value=0), \
              patch("polytoken_herdr.launcher.reap_owned_session") as reap, \
-             patch("polytoken_herdr.launcher.create_owned_session") as create:
+             patch("polytoken_herdr.launcher.create_owned_session", return_value=("preexisting", ["attach"], ("preexisting", 123, 456, "token"))):
             self.assertEqual(run(None, None, None, "preexisting", None, "native",
                                  reap_owned_on_exit=True), 0)
-        self.assertEqual(proxy.call_args.args[0], ["polytoken", "continue", "--", "preexisting"])
-        create.assert_not_called()
-        reap.assert_called_once_with(None, str(Path("/tmp") / ".local" / "share" /
-                                            "polytoken" / "sessions"))
+        reap.assert_not_called()
 
     def test_owned_attach_failure_reaps_exact_created_session_in_both_environments(self):
         for terminal in ('t99', ''):
@@ -261,37 +263,82 @@ class LauncherTests(unittest.TestCase):
                  patch('polytoken_herdr.launcher.reap_owned_session') as reap:
                 with self.assertRaisesRegex(OSError, 'attach failed'):
                     run(None, None, None, storage='native', reap_owned_on_exit=True)
-                reap.assert_called_once_with('fresh', str(Path('/tmp')/'.local/share/polytoken/sessions'))
+                reap.assert_not_called()
 
     def test_no_attach_start_uses_exact_cli_session_id_then_strict_attach(self):
         from types import SimpleNamespace
         from polytoken_herdr.launcher import create_owned_session
-        record = {"session_id": "fresh-session", "pid": 54321}
+        record = {"session_id": "fresh-session", "pid": 54321, "port": 1234}
         with patch("polytoken_herdr.launcher.subprocess.run",
-                   return_value=SimpleNamespace(stdout="fresh-session\n")) as start, \
-             patch("polytoken_herdr.launcher.daemon_record", return_value=record):
+                   return_value=SimpleNamespace(stdout="session_id=fresh-session port=1234\n")) as start, \
+             patch("polytoken_herdr.launcher.daemon_record", return_value=record), \
+             patch("polytoken_herdr.launcher.capture_owned_daemon", return_value="owned"):
             identifier, attach, observed = create_owned_session(
                 None, "/registry/sessions", None, "hello", None, None,
                 "/registry/sessions", {})
         self.assertEqual(identifier, "fresh-session")
         self.assertEqual(attach, ["polytoken", "attach", "--sessions-dir",
                                   "/registry/sessions", "--", "fresh-session"])
-        self.assertIs(observed, record)
+        self.assertEqual(observed, "owned")
         self.assertIn("--no-attach", start.call_args.args[0])
         self.assertEqual(start.call_args.args[0][-1], "--no-attach")
 
-    def test_no_attach_stopped_continuation_refuses_unchanged_daemon_pid(self):
+    def test_no_attach_refuses_registry_replacement_with_different_port(self):
         from types import SimpleNamespace
         from polytoken_herdr.launcher import create_owned_session
-        prior = {"session_id": "stored-session", "pid": 123}
-        current = {"session_id": "stored-session", "pid": 123}
-        with patch("polytoken_herdr.launcher.subprocess.run",
-                   return_value=SimpleNamespace(stdout="stored-session\n")), \
-             patch("polytoken_herdr.launcher.daemon_record", return_value=current):
-            with self.assertRaisesRegex(RuntimeError, "not newly owned"):
-                create_owned_session(None, "/registry/sessions", None, None,
-                                     "stored-session", None, "/registry/sessions", {},
-                                     previous_record=prior)
+        with patch("polytoken_herdr.launcher.subprocess.run", return_value=SimpleNamespace(stdout="session_id=stored port=1111\n")), \
+             patch("polytoken_herdr.launcher.daemon_record", return_value={"session_id": "stored", "pid": 222, "port": 2222}), \
+             patch("polytoken_herdr.launcher.capture_owned_daemon") as capture:
+            with self.assertRaisesRegex(RuntimeError, "could not be corroborated"):
+                create_owned_session(None, "/registry", None, None, "stored", None, "/registry", {})
+            capture.assert_not_called()
+
+    def test_terminal_hangup_stops_associated_daemon_in_both_paths(self):
+        import signal
+        for terminal in ('t99', ''):
+            with self.subTest(terminal=terminal), \
+                 patch.dict(os.environ, {'HC_TERMINAL_ID': terminal, 'HOME': '/tmp'}, clear=True), \
+                 patch('polytoken_herdr.launcher.create_owned_session', return_value=('stored', ['attach'], ('stored', 123, 456, 'token'))), \
+                 patch('polytoken_herdr.launcher.terminal_output'), \
+                 patch('polytoken_herdr.launcher.run_proxy', side_effect=lambda *args: os.kill(os.getpid(), signal.SIGHUP)), \
+                 patch('polytoken_herdr.launcher.wait_for_tui', side_effect=lambda *args: os.kill(os.getpid(), signal.SIGHUP)), \
+                 patch('polytoken_herdr.launcher.reap_owned_session') as reap:
+                with self.assertRaises(SystemExit):
+                    run(None, None, None, resume='stored', storage='native', reap_owned_on_exit=True)
+                reap.assert_called_once_with(('stored', 123, 456, 'token'))
+
+    def test_hangup_during_start_waits_for_identity_then_stops_daemon(self):
+        import signal
+        owned = ('stored', 123, 456, 'token')
+        def create(*args, **kwargs):
+            os.kill(os.getpid(), signal.SIGHUP)
+            return 'stored', ['attach'], owned
+        for terminal in ('t99', ''):
+            with self.subTest(terminal=terminal), \
+                 patch.dict(os.environ, {'HC_TERMINAL_ID': terminal, 'HOME': '/tmp'}, clear=True), \
+                 patch('polytoken_herdr.launcher.create_owned_session', side_effect=create), \
+                 patch('polytoken_herdr.launcher.reap_owned_session') as reap, \
+                 patch('polytoken_herdr.launcher.wait_for_tui') as wait, \
+                 patch('polytoken_herdr.launcher.run_proxy') as proxy:
+                with self.assertRaises(SystemExit):
+                    run(None, None, None, resume='stored', storage='native', reap_owned_on_exit=True)
+                reap.assert_called_once_with(owned)
+                wait.assert_not_called()
+                proxy.assert_not_called()
+
+    def test_hangup_during_post_capture_label_stops_daemon(self):
+        import signal
+        def label(values):
+            if any(value.startswith('polytoken.session=') for value in values):
+                os.kill(os.getpid(), signal.SIGHUP)
+        owned = ('stored', 123, 456, 'token')
+        with patch.dict(os.environ, {'HC_TERMINAL_ID': 't99', 'HOME': '/tmp'}, clear=True), \
+             patch('polytoken_herdr.launcher.create_owned_session', return_value=('stored', ['attach'], owned)), \
+             patch('polytoken_herdr.launcher.mark_terminal', side_effect=label), \
+             patch('polytoken_herdr.launcher.reap_owned_session') as reap:
+            with self.assertRaises(SystemExit):
+                run(None, None, None, resume='stored', storage='native', reap_owned_on_exit=True)
+            reap.assert_called_once_with(owned)
 
     def test_managed_run_binds_reporter_and_cleans_only_its_private_registry(self):
         with tempfile.TemporaryDirectory() as root, \
