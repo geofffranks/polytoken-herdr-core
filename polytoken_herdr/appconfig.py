@@ -6,7 +6,7 @@ import tempfile
 from pathlib import Path
 
 PROGRAM_KEY = "polytoken"
-ICON_RELPATH = "polytoken-icons/polytoken-monochrome.webp"
+ICON_RELPATH = "polytoken-icons/polytoken-monochrome.png"
 BACKUP_NAME = "programs.json.herdr-backup"
 
 
@@ -29,7 +29,7 @@ def program_entry(run):
 
 
 def _icon_source():
-    source = Path(__file__).resolve().parents[1] / "assets" / "polytoken.webp"
+    source = Path(__file__).resolve().parents[1] / "assets" / "polytoken.png"
     if not source.is_file():
         raise ValueError(f"Icon missing from checkout: {source}")
     return source
