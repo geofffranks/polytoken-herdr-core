@@ -6,7 +6,7 @@ import tempfile
 from pathlib import Path
 
 PROGRAM_KEY = "polytoken"
-ICON_RELPATH = "polytoken-icons/polytoken.webp"
+ICON_RELPATH = "polytoken-icons/polytoken-monochrome.webp"
 BACKUP_NAME = "programs.json.herdr-backup"
 
 
