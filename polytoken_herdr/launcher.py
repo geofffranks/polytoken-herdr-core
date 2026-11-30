@@ -227,8 +227,8 @@ def _run(config, model, prompt, resume, sessions, storage, launch_config, facet,
          reap_owned_on_exit, state):
     if resume is not None:
         session_id(resume)
-    # Manual sessions preserve native history and stop their associated daemon
-    # on terminal termination. Normal TUI exit retains native quit/detach behavior.
+    # Standalone sessions honor the selected storage. Owned-exit mode stops
+    # the captured daemon on terminal termination; normal exit preserves it.
     if not os.environ.get("HC_TERMINAL_ID"):
         if not reap_owned_on_exit:
             settings = launchconfig.load(launch_config)
@@ -382,8 +382,8 @@ def attach_command(sessions, config, identifier):
 def mark_terminal(labels):
     """Best-effort creation-side labels on this adapter-owned hc terminal.
 
-    A failed label write never kills the session; it only delays exact
-    association until the reporter callback binds the same values.
+    A failed label write never kills the session; native labels may still
+    bind the session when the TUI starts.
     """
     terminal = os.environ.get("HC_TERMINAL_ID")
     if not terminal:
@@ -400,7 +400,7 @@ def mark_view_started(env):
     """Record, at the terminal, that this view's TUI was asked to attach.
 
     This is an attempt marker only and never proves attachment: readiness
-    requires reporter evidence (view.attachment_ready), and a strict-attach
+    requires terminal status evidence (view.attachment_ready), and a strict-attach
     failure finishes the terminal instead. The label exists so a caller can
     distinguish "attach attempted" from "terminal created".
     """

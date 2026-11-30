@@ -180,9 +180,11 @@ class ReadyTests(unittest.TestCase):
     def test_ready_reflects_the_pinned_agent_statuses_or_the_reported_flag(self):
         self.assertTrue(is_ready(record(reported=True)))
         self.assertFalse(is_ready(record(reported=False)))
+        self.assertEqual(set(view.AGENT_STATES), {"working", "idle", "blocked", "done", "error"})
         for status in view.AGENT_STATES:
-            self.assertTrue(is_ready(record(status=status)),
-                            f"status {status!r} is reporter evidence")
+            for reported in (False, True):
+                self.assertTrue(is_ready(record(status=status, reported=reported)),
+                                f"status {status!r} is readiness evidence")
         self.assertFalse(is_ready(record()))
         self.assertFalse(is_ready(record(status="starting")))
         self.assertFalse(is_ready(record(status="exited")))

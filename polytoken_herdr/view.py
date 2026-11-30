@@ -1,7 +1,7 @@
 """Strict live-session views and background launches returning terminal identity.
 
 A view attaches one existing, running Polytoken daemon to one hc terminal
-through the adapter's serialized TUI/reporting path. A view never creates,
+through a direct TUI child with native status reporting. A view never creates,
 continues, resumes or reaps a daemon: the child runs `polytoken attach` with
 an exact session ID, which fails on the documented surface when the daemon is
 not running. Terminal identity (hc address and name) is distinct from daemon
