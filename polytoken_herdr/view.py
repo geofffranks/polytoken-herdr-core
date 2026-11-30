@@ -73,7 +73,7 @@ def view_name(session, registry):
 
 
 def is_ready(record):
-    """Reporter evidence: hc saw an agent report or a live agent status.
+    """Status evidence: hc saw an agent report or a recognized agent status.
 
     Either a truthy ``reported`` flag or one of the pinned agent statuses
     (working, idle, blocked, done, error) is evidence; no status yet, or an
@@ -89,9 +89,9 @@ def is_ready(record):
 def attachment_ready(record):
     """Actual attachment evidence on a live terminal; never a heuristic.
 
-    Only the reporter proves a TUI attach: hc observed an agent report or a
-    live agent status on this terminal. A started marker alone, an idle TUI
-    that has not reported, or an agreement-pending first run all stay
+    Only native status evidence proves a TUI attach: hc observed an agent
+    report or a recognized status on this terminal. A started marker alone,
+    an idle TUI without status, or an agreement-pending first run all stay
     unproven and return False.
     """
     if record.get("state") != "live":
