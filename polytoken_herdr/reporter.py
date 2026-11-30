@@ -1,48 +1,49 @@
-"""Receive Polytoken's legacy pane callbacks and reopen their controlling tty."""
-# pattern: Imperative Shell
+"""Record and read Polytoken restore labels; never report pane status."""
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 
-from .output import terminal_output
-from .report import parse_report, session_id
+
+def session_id(value):
+    if not re.fullmatch(r"[A-Za-z0-9._][A-Za-z0-9._-]*", value):
+        raise ValueError("invalid Polytoken session ID")
+    return value
 
 
-def reporter_environment(original: dict[str, str], sessions: str | None) -> dict[str, str]:
-    """Bind callbacks to this checkout only when running in an hc terminal."""
-    env = dict(original)
-    terminal = env.get("HC_TERMINAL_ID")
-    if not terminal:
-        return env
-    env.update(HERDR_ENV="1", HERDR_PANE_ID=terminal,
-               HERDR_BIN_PATH=str(Path(__file__).resolve().parents[1] / "bin" / "polytoken-herdr"),
-               POLYTOKEN_HERDR_REPORTER="1", POLYTOKEN_HERDR_SESSIONS_DIR=sessions or "")
-    return env
+def label_environment(original, sessions):
+    terminal = original["HC_TERMINAL_ID"]
+    launcher = Path(__file__).resolve().parents[1] / "bin" / "polytoken-herdr"
+    return dict(original, HERDR_ENV="1", HERDR_PANE_ID=terminal,
+                HERDR_BIN_PATH=str(launcher), POLYTOKEN_HERDR_REPORTER="labels-only",
+                POLYTOKEN_HERDR_SESSIONS_DIR=sessions or "")
 
 
-def callback(arguments: list[str]) -> int:
-    """Translate one callback; stdout/stderr may both be /dev/null."""
+def callback(arguments):
     terminal = os.environ.get("HC_TERMINAL_ID")
-    if (os.environ.get("POLYTOKEN_HERDR_REPORTER") != "1" or not terminal
-            or os.environ.get("HERDR_PANE_ID") != terminal):
-        raise ValueError("pane callbacks require a bound polytoken-herdr terminal")
-    report = parse_report(arguments)
-    if report.output:
-        with terminal_output() as output:
-            output.write(report.output)
-    if report.session:
-        # Synchronous bounded label write: no detached processes or stale label races
-        # introduced by this adapter. A failed label update is a callback failure.
-        subprocess.run(["hc", "label", terminal, "polytoken.session=" + report.session,
-                        "polytoken.sessions_dir=" + os.environ.get("POLYTOKEN_HERDR_SESSIONS_DIR", "")],
-                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, timeout=1, check=True)
-    return 0
+    if (not terminal or os.environ.get("HERDR_PANE_ID") != terminal
+            or os.environ.get("POLYTOKEN_HERDR_REPORTER") not in {"labels-only", "1"}):
+        raise ValueError("restore labels require a bound polytoken-herdr terminal")
+    if arguments[:1] != ["report-agent"]:
+        return
+    fields = arguments[1:]
+    if "--" in fields:
+        fields = fields[:fields.index("--")]
+    flag = "--agent-session-id"
+    if flag not in fields:
+        return
+    index = fields.index(flag) + 1
+    if index == len(fields):
+        raise ValueError("missing Polytoken session ID")
+    identifier = session_id(fields[index])
+    subprocess.run(["hc", "label", terminal, "polytoken.session=" + identifier,
+                    "polytoken.sessions_dir=" + os.environ.get("POLYTOKEN_HERDR_SESSIONS_DIR", "")],
+                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL, timeout=1, check=True)
 
 
-def restore_labels() -> tuple[str, str | None]:
-    """Read a validated session and registry from the current terminal's labels."""
+def restore_labels():
     terminal = os.environ.get("HC_TERMINAL_ID")
     if not terminal:
         raise ValueError("restore requires an hc terminal")

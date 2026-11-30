@@ -24,13 +24,12 @@ import subprocess
 import time
 
 from . import launchconfig
-from .launcher import entry_argv
-from .report import session_id
+from .reporter import session_id
 
 VIEW_LABEL = "polytoken.view"
 MANAGED_LABEL = "polytoken.managed"
 STARTED_LABEL = "polytoken.view.started"
-AGENT_STATES = ("working", "idle", "blocked")
+AGENT_STATES = ("working", "idle", "blocked", "done", "error")
 POLL_SECONDS = 0.5
 HC_TIMEOUT = 30
 
@@ -74,7 +73,14 @@ def view_name(session, registry):
 
 
 def is_ready(record):
-    """Reporter evidence: hc saw an agent report or a live agent status."""
+    """Reporter evidence: hc saw an agent report or a live agent status.
+
+    Either a truthy ``reported`` flag or one of the pinned agent statuses
+    (working, idle, blocked, done, error) is evidence; no status yet, or an
+    unrecognized value, never claims readiness. Readiness evidence alone is
+    not attachment: ``attachment_ready`` still requires a live terminal, so
+    a finished terminal stays not-ready however its evidence persisted.
+    """
     if record.get("reported"):
         return True
     return record.get("status") in AGENT_STATES
@@ -219,6 +225,7 @@ def view_terminal(session, config=None, sessions_dir=None, launch_config=None,
     labels = [f"polytoken.session={session}", f"{VIEW_LABEL}=1"]
     if registry:
         labels.append(f"polytoken.sessions_dir={registry}")
+    from .launcher import entry_argv
     child = entry_argv("attach") + ["--session", session]
     if registry:
         # Pin the exact registry in the child; the hc core's environment is
@@ -323,7 +330,7 @@ def start_terminal(cwd=".", config=None, model=None, prompt=None, storage=None,
     argv. A resumed session reuses its existing live managed or view terminal
     instead of resuming twice.
     """
-    from .launcher import launch_selection
+    from .launcher import entry_argv, launch_selection
     waited = wait_ready_seconds is not None
     if resume is not None:
         # An empty or malformed --continue is diagnosed, never treated as a

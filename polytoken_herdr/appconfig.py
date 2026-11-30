@@ -60,7 +60,7 @@ def _atomic_write(target, document, original):
         Path(temporary).unlink(missing_ok=True)
 
 
-def install_app(home, launcher):
+def install_app(home):
     """Add this adapter's program entry and icon to a Herdr app home.
 
     Existing entries under other keys are preserved. A differing previous
@@ -69,10 +69,10 @@ def install_app(home, launcher):
     are preserved. Returns True when programs.json changed.
     """
     home = Path(home)
-    launcher = Path(launcher)
-    if not launcher.exists():
+    launcher = default_launcher()
+    if not launcher.is_file():
         raise ValueError(f"Launcher not linked yet: {launcher}; run install.sh first")
-    entry = program_entry([str(launcher), "run", "--global"])
+    entry = program_entry([str(launcher), "new"])
     home.mkdir(parents=True, exist_ok=True)
     target = home / "programs.json"
     if target.is_symlink():
@@ -128,8 +128,14 @@ def remove_app(home):
             raise ValueError("programs.json must contain an object")
         programs = document.get("programs")
         if isinstance(programs, dict) and PROGRAM_KEY in programs:
+            entry = programs[PROGRAM_KEY]
+            expected = [str(default_launcher()), "new"]
+            if not isinstance(entry, dict) or entry.get("run") != expected or entry.get("icon") != ICON_RELPATH:
+                return None  # Another installer owns this program entry and icon.
             removed = programs.pop(PROGRAM_KEY)
             _atomic_write(target, document, original)
+    if removed is None:
+        return None
     icon = home / ICON_RELPATH
     if icon.is_symlink() or icon.exists():
         icon.unlink()

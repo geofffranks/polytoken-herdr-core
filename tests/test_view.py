@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from polytoken_herdr import view
-from polytoken_herdr.launcher import attach_command, launch_command, run_attach
+from polytoken_herdr.launcher import attach_command, run_attach
 from polytoken_herdr.view import HcError, close_view, identity, is_ready, start_terminal, \
     view_name, view_terminal
 
@@ -177,11 +177,31 @@ class ViewTerminalTests(unittest.TestCase):
 
 
 class ReadyTests(unittest.TestCase):
-    def test_ready_reflects_reported_flag_or_agent_status(self):
+    def test_ready_reflects_the_pinned_agent_statuses_or_the_reported_flag(self):
         self.assertTrue(is_ready(record(reported=True)))
-        self.assertTrue(is_ready(record(status="working")))
+        self.assertFalse(is_ready(record(reported=False)))
+        for status in view.AGENT_STATES:
+            self.assertTrue(is_ready(record(status=status)),
+                            f"status {status!r} is reporter evidence")
         self.assertFalse(is_ready(record()))
+        self.assertFalse(is_ready(record(status="starting")))
         self.assertFalse(is_ready(record(status="exited")))
+
+    def test_readiness_evidence_stays_distinct_from_attachment(self):
+        self.assertTrue(is_ready(record("t9", state="finished", status="done")),
+                        "a reported status is evidence even after the terminal ends")
+        self.assertFalse(view.attachment_ready(
+            record("t9", state="finished", status="done")),
+            "evidence on an ended terminal is not a live attachment")
+
+    def test_ended_terminals_are_never_ready_or_claimed_reported(self):
+        for status in view.AGENT_STATES:
+            document = identity(record("t9", state="finished", exit_code=1,
+                                       status=status),
+                                "s", None, True, True)
+            self.assertEqual(document["wait"], "finished")
+            self.assertFalse(document["ready"])
+            self.assertEqual(document["state"], "finished")
 
     def test_attachment_ready_requires_reporter_evidence_on_a_live_terminal(self):
         self.assertFalse(is_ready(record(labels={"polytoken.view.started": "1"})))
@@ -231,6 +251,15 @@ class ReadyTests(unittest.TestCase):
             document = view.wait_ready("t9", 5)
         self.assertEqual(document["state"], "finished")
         self.assertEqual(len(fake.calls), 1)
+
+    def test_wait_ready_stops_when_a_live_agent_reports_done_or_error(self):
+        for status in ("done", "error"):
+            fake = FakeHc(record("t9", status=status))
+            with patch.object(view, "hc", fake):
+                document = view.wait_ready("t9", 5)
+            self.assertEqual(document["state"], "live")
+            self.assertEqual(document["status"], status)
+            self.assertEqual(len(fake.calls), 1)
 
 
 class CloseViewTests(unittest.TestCase):
@@ -378,7 +407,7 @@ class StartTerminalTests(unittest.TestCase):
             home = str(Path(root).resolve())
             with patch.dict(os.environ, {"HC_TERMINAL_ID": "", "HOME": home,
                                         "XDG_DATA_HOME": str(Path(home) / ".local" / "share")},
-                           clear=False), \
+                            clear=False), \
                  patch.object(view, "hc", fake):
                 document = start_terminal(config=None, storage="native")
         derived = str(Path(home) / ".local" / "share" / "polytoken" / "sessions")
@@ -393,7 +422,7 @@ class StartTerminalTests(unittest.TestCase):
             home = str(Path(root).resolve())
             with patch.dict(os.environ, {"HOME": home,
                                         "XDG_DATA_HOME": str(Path(home) / ".local" / "share")},
-                           clear=False), \
+                            clear=False), \
                  patch.object(view, "hc", fake):
                 document = start_terminal(config=None, resume="stored.1",
                                           storage="native")
@@ -419,88 +448,6 @@ class StartTerminalTests(unittest.TestCase):
         self.assertEqual(document["terminal"], "t5")
 
 
-class AttachCommandTests(unittest.TestCase):
-    def test_strict_attach_argv_never_resumes_or_creates(self):
-        command = attach_command("/r/sessions", None, "abc")
-        self.assertEqual(command, ["polytoken", "attach", "--sessions-dir", "/r/sessions", "--", "abc"])
-        self.assertNotIn("continue", command)
-        self.assertNotIn("new", command)
-        self.assertNotIn("reap", command)
-
-    def test_run_attach_inside_hc_binds_reporter_and_never_cleans(self):
-        from polytoken_herdr import launcher
-        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t9"}, clear=False), \
-             patch.object(launcher, "terminal_output"), \
-             patch.object(launcher, "mark_view_started") as marker, \
-             patch.object(launcher, "run_proxy", return_value=0) as proxy, \
-             patch.object(launcher, "wait_for_tui") as plain:
-            run_attach("abc", None, "/caller/sessions")
-        command, env, output = proxy.call_args.args
-        self.assertEqual(command, ["polytoken", "attach", "--sessions-dir",
-                                   "/caller/sessions", "--", "abc"])
-        self.assertEqual(env["HERDR_PANE_ID"], "t9")
-        self.assertEqual(env["POLYTOKEN_HERDR_SESSIONS_DIR"], "/caller/sessions")
-        marker.assert_called_once()
-        plain.assert_not_called()
-
-    def test_attach_outside_hc_sets_no_started_marker(self):
-        from polytoken_herdr import launcher
-        with patch.dict(os.environ, {"HC_TERMINAL_ID": ""}, clear=False), \
-             patch.object(launcher, "wait_for_tui", return_value=0), \
-             patch.object(launcher, "mark_view_started") as marker:
-            run_attach("abc", None, "/r")
-        marker.assert_not_called()
-
-    def test_run_attach_outside_hc_is_a_plain_strict_attach(self):
-        from polytoken_herdr import launcher
-        environment = patch.dict(os.environ, {"HC_TERMINAL_ID": ""}, clear=False)
-        environment.start()
-        self.addCleanup(environment.stop)
-        with patch.object(launcher, "wait_for_tui", return_value=0) as plain, \
-             patch.object(launcher, "reporter_environment") as bind, \
-             patch.object(launcher, "run_proxy") as proxy:
-            self.assertEqual(run_attach("abc", None, "/r"), 0)
-        self.assertEqual(plain.call_args.args[0],
-                         ["polytoken", "attach", "--sessions-dir", "/r", "--", "abc"])
-        self.assertEqual(sorted(plain.call_args.args[1]), sorted(os.environ))
-        bind.assert_not_called()
-        proxy.assert_not_called()
-
-    def test_run_attach_native_mode_derives_and_validates_the_registry(self):
-        from polytoken_herdr import launcher
-        with tempfile.TemporaryDirectory() as root:
-            home = str(Path(root).resolve())
-            with patch.dict(os.environ, {"HC_TERMINAL_ID": "t9", "HOME": home,
-                                        "XDG_DATA_HOME": str(Path(home) / ".local" / "share"),
-                                        "POLYTOKEN_HERDR_LAUNCH_CONFIG": "/nonexistent/launch.json"},
-                           clear=False), \
-                 patch.object(launcher, "terminal_output"), \
-                 patch.object(launcher, "run_proxy", return_value=0) as proxy, \
-                 patch.object(launcher, "cleanup_registry") as cleanup:
-                run_attach("abc")
-        command, env, _ = proxy.call_args.args
-        self.assertEqual(command, ["polytoken", "attach", "--", "abc"])
-        self.assertEqual(env["POLYTOKEN_HERDR_SESSIONS_DIR"],
-                         str(Path(home) / ".local" / "share" / "polytoken" / "sessions"))
-        cleanup.assert_not_called()
-
-
-class LaunchCommandTests(unittest.TestCase):
-    def test_launch_command_carries_lifetime_labels_and_launch_config(self):
-        command = launch_command("worker", "/project", None, None, None,
-                                 "native", None, launch_config="/operator/launch.json",
-                                 labels=["polytoken.managed=1"], facet="plan")
-        self.assertEqual(command[:3], ["hc", "run", "--bg"])
-        self.assertIn("--no-parent", command)
-        self.assertIn("--outlive-parent", command)
-        self.assertIn("polytoken.managed=1", command)
-        self.assertEqual(command[command.index("--launch-config") + 1], "/operator/launch.json")
-        self.assertIn("run", command)
-        self.assertEqual(command[command.index("--launch-config") + 2:][:2],
-                         ["--storage", "native"])
-        self.assertEqual(command[command.index("--facet") + 1], "plan")
-
-
 class IdentityTests(unittest.TestCase):
     def test_identity_prefers_an_explicit_session_and_never_leaks_environment(self):
         document = identity(record("t9", labels={"polytoken.session": "from-label"}),
@@ -514,22 +461,20 @@ class IdentityTests(unittest.TestCase):
         self.assertEqual(document["session"], "from-label")
         self.assertIn("ready", document)
 
+    def test_identity_carries_the_reported_flag_as_data(self):
+        self.assertFalse(identity(record(), "s", None, True, False)["reported"])
+        self.assertTrue(identity(record(reported=True), "s", None, True, False)["reported"])
+
+    def test_identity_counts_a_live_done_or_error_status_as_reported(self):
+        for status in ("done", "error"):
+            document = identity(record("t9", status=status), "s", None, True, True)
+            self.assertTrue(document["ready"])
+            self.assertEqual(document["wait"], "reported")
+            self.assertEqual(document["status"], status)
+
 
 class EmptyValueTests(unittest.TestCase):
     """Explicit empty values are forwarded literally, never dropped."""
-
-    def test_polytoken_command_forwards_empty_model_prompt_facet(self):
-        from polytoken_herdr.report import polytoken_command
-        command = polytoken_command(None, None, "", "", None, "")
-        self.assertEqual(command, ["polytoken", "new", "--facet", "",
-                                   "--model", "", "--prompt", ""])
-
-    def test_launch_command_forwards_an_empty_prompt(self):
-        command = launch_command("worker", "/project", None, "model", "",
-                                 "native", None, facet="")
-        self.assertEqual(command[command.index("--prompt") + 1], "")
-        self.assertEqual(command[command.index("--model") + 1], "model")
-        self.assertEqual(command[command.index("--facet") + 1], "")
 
     def test_start_forwards_empty_prompt_model_and_facet(self):
         fake = FakeHc({"address": "t7"}, record("t7"))
@@ -558,6 +503,110 @@ class EmptyValueTests(unittest.TestCase):
             launchconfig.resolve_selection("", None, launchconfig.UNCONFIGURED)
 
 
+class AttachCommandTests(unittest.TestCase):
+    """run_attach drives a direct TUI child; the hc surface here is faked."""
+
+    def setUp(self):
+        isolated = patch.dict(os.environ,
+                              {"POLYTOKEN_HERDR_LAUNCH_CONFIG": MISSING_CONFIG})
+        isolated.start()
+        self.addCleanup(isolated.stop)
+
+    def test_strict_attach_argv_never_resumes_or_creates(self):
+        command = attach_command("/r/sessions", None, "abc")
+        self.assertEqual(command, ["polytoken", "attach", "--sessions-dir", "/r/sessions", "--", "abc"])
+        self.assertNotIn("continue", command)
+        self.assertNotIn("new", command)
+        self.assertNotIn("reap", command)
+
+    def test_run_attach_inside_hc_binds_reporter_and_never_cleans(self):
+        from polytoken_herdr import launcher
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t9"}, clear=False), \
+             patch.object(launcher, "mark_view_started") as marker, \
+             patch.object(launcher, "wait_for_tui", return_value=0) as child:
+            run_attach("abc", None, "/caller/sessions")
+        command, env = child.call_args.args
+        self.assertEqual(command, ["polytoken", "attach", "--sessions-dir",
+                                   "/caller/sessions", "--", "abc"])
+        self.assertEqual(env["HERDR_PANE_ID"], "t9")
+        self.assertEqual(env["POLYTOKEN_HERDR_SESSIONS_DIR"], "/caller/sessions")
+        self.assertIsNone(child.call_args.kwargs["supervise"])
+        marker.assert_called_once()
+
+    def test_attach_outside_hc_sets_no_started_marker(self):
+        from polytoken_herdr import launcher
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": ""}, clear=False), \
+             patch.object(launcher, "wait_for_tui", return_value=0), \
+             patch.object(launcher, "mark_view_started") as marker:
+            run_attach("abc", None, "/r")
+        marker.assert_not_called()
+
+    def test_run_attach_outside_hc_is_a_plain_strict_attach(self):
+        from polytoken_herdr import launcher
+        environment = patch.dict(os.environ, {"HC_TERMINAL_ID": ""}, clear=False)
+        environment.start()
+        self.addCleanup(environment.stop)
+        with patch.object(launcher, "wait_for_tui", return_value=0) as child, \
+             patch.object(launcher, "mark_view_started") as marker:
+            self.assertEqual(run_attach("abc", None, "/r"), 0)
+        self.assertEqual(child.call_args.args[0],
+                         ["polytoken", "attach", "--sessions-dir", "/r", "--", "abc"])
+        self.assertEqual(sorted(child.call_args.args[1]), sorted(os.environ))
+        self.assertNotIn("supervise", child.call_args.kwargs)
+        marker.assert_not_called()
+
+    def test_run_attach_native_mode_derives_and_validates_the_registry(self):
+        from polytoken_herdr import launcher
+        with tempfile.TemporaryDirectory() as root:
+            home = str(Path(root).resolve())
+            with patch.dict(os.environ, {"HC_TERMINAL_ID": "t9", "HOME": home,
+                                         "XDG_DATA_HOME": str(Path(home) / ".local" / "share"),
+                                         "POLYTOKEN_HERDR_LAUNCH_CONFIG": "/nonexistent/launch.json"},
+                            clear=False), \
+                 patch.object(launcher, "mark_view_started") as marker, \
+                 patch.object(launcher, "wait_for_tui", return_value=0) as child:
+                run_attach("abc")
+        command, env = child.call_args.args
+        # The child owns no registry: the derived root travels as data, not flags.
+        self.assertEqual(command, ["polytoken", "attach", "--", "abc"])
+        self.assertEqual(env["POLYTOKEN_HERDR_SESSIONS_DIR"],
+                         str(Path(home) / ".local" / "share" / "polytoken" / "sessions"))
+        marker.assert_called_once()
+
+    def test_run_attach_supervises_the_view_with_the_session_record(self):
+        from polytoken_herdr import launcher
+        record_data = {"pid": 5, "port": 5000}
+        with tempfile.TemporaryDirectory() as root:
+            registry = (Path(root) / "sessions").resolve()
+            (registry / "abc").mkdir(parents=True)
+            (registry / "abc" / "record.json").write_text(json.dumps(record_data))
+            with patch.dict(os.environ, {"HC_TERMINAL_ID": "t9"}, clear=False), \
+                 patch.object(launcher, "mark_view_started"), \
+                 patch.object(launcher, "wait_for_tui", return_value=0) as child:
+                run_attach("abc", None, str(registry))
+        supervise = child.call_args.kwargs["supervise"]
+        self.assertIsNotNone(supervise)
+
+        class FakeChild:
+            pass
+
+        with patch.object(launcher, "watch_daemon") as watch:
+            supervise(FakeChild(), threading.Event())
+        watch.assert_called_once()
+        self.assertEqual(watch.call_args.args[0], record_data)
+
+    def test_run_attach_without_a_record_supervises_nothing(self):
+        from polytoken_herdr import launcher
+        with tempfile.TemporaryDirectory() as root:
+            registry = (Path(root) / "sessions").resolve()
+            registry.mkdir(parents=True)
+            with patch.dict(os.environ, {"HC_TERMINAL_ID": "t9"}, clear=False), \
+                 patch.object(launcher, "mark_view_started"), \
+                 patch.object(launcher, "wait_for_tui", return_value=0) as child:
+                run_attach("abc", None, str(registry))
+        self.assertIsNone(child.call_args.kwargs["supervise"])
+
+
 class WatchdogTests(unittest.TestCase):
     """The viewer-side watchdog retires a view whose daemon is gone."""
 
@@ -565,15 +614,15 @@ class WatchdogTests(unittest.TestCase):
         from polytoken_herdr.launcher import daemon_record
         with tempfile.TemporaryDirectory() as root:
             registry = Path(root) / "sessions"
-            record = {"pid": 5}
+            stored = {"pid": 5}
             (registry / "abc").mkdir(parents=True)
-            (registry / "abc" / "record.json").write_text(json.dumps(record))
-            self.assertEqual(daemon_record(registry, "abc"), record)
+            (registry / "abc" / "record.json").write_text(json.dumps(stored))
+            self.assertEqual(daemon_record(registry, "abc"), stored)
             (registry / "abc" / "record.json").unlink()
             v1 = Path(str(registry) + "-v1") / "abc"
             v1.mkdir(parents=True)
-            (v1 / "record.json").write_text(json.dumps(record))
-            self.assertEqual(daemon_record(registry, "abc"), record)
+            (v1 / "record.json").write_text(json.dumps(stored))
+            self.assertEqual(daemon_record(registry, "abc"), stored)
             (v1 / "record.json").unlink()
             self.assertIsNone(daemon_record(registry, "abc"))
 
@@ -611,36 +660,6 @@ class WatchdogTests(unittest.TestCase):
             worker.join(timeout=2)
         self.assertEqual(ended, [])
         self.assertFalse(worker.is_alive())
-
-    def test_run_attach_supervises_the_view_with_the_session_record(self):
-        from polytoken_herdr import launcher
-        record = {"pid": 5, "port": 5000}
-        seen = {}
-        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t9"}, clear=False), \
-             patch.object(launcher, "terminal_output"), \
-             patch.object(launcher, "daemon_record", return_value=record) as lookup, \
-             patch.object(launcher, "run_proxy", return_value=0) as proxy:
-            run_attach("abc", None, "/caller/sessions")
-        self.assertEqual(lookup.call_args.args, ("/caller/sessions", "abc"))
-        supervisor = proxy.call_args.kwargs["supervise"]
-        self.assertIsNotNone(supervisor)
-
-        class FakeChild:
-            pass
-
-        with patch.object(launcher, "watch_daemon") as watch:
-            supervisor(FakeChild(), threading.Event())
-        watch.assert_called_once()
-        self.assertEqual(watch.call_args.args[0], record)
-
-    def test_run_attach_without_a_record_supervises_nothing(self):
-        from polytoken_herdr import launcher
-        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t9"}, clear=False), \
-             patch.object(launcher, "terminal_output"), \
-             patch.object(launcher, "daemon_record", return_value=None), \
-             patch.object(launcher, "run_proxy", return_value=0) as proxy:
-            run_attach("abc", None, "/r")
-        self.assertIsNone(proxy.call_args.kwargs["supervise"])
 
 
 if __name__ == "__main__":

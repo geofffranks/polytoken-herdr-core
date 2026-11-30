@@ -1,25 +1,40 @@
-"""Launch attached Polytoken with its built-in Herdr status reporter."""
-# pattern: Imperative Shell
+"""Launch Polytoken with native status and retained storage and views."""
 import json
 import os
 import re
 import signal
+import sys
 from contextlib import contextmanager
 from pathlib import Path
-import subprocess
 import shutil
-import sys
+import signal
+import subprocess
 import tempfile
 import threading
 import time
 from urllib.request import ProxyHandler, Request, build_opener
 
-from .report import polytoken_command, session_id
-from .reporter import reporter_environment
+from .reporter import label_environment, restore_labels, session_id
 from . import launchconfig
-from .output import terminal_output
-from .stream import SerializedOutput
-from .proxy import run_proxy
+
+
+def polytoken_command(config, sessions, model, prompt, resume=None, facet=None):
+    """Build native Polytoken argv without splitting caller-supplied operands."""
+    command = ["polytoken"]
+    if config is not None:
+        command += ["--config-dir", str(config)]
+    command += ["continue"] if resume is not None else ["new"]
+    if sessions is not None:
+        command += ["--sessions-dir", str(sessions)]
+    if resume is not None:
+        return command + ["--", session_id(resume)]
+    if facet is not None:
+        command += ["--facet", facet]
+    if model is not None:
+        command += ["--model", model]
+    if prompt is not None:
+        command += ["--prompt", prompt]
+    return command
 
 
 def entry_argv(subcommand):
@@ -87,8 +102,7 @@ def termination_cleanup(on_termination=None, defer=None):
     signals = (signal.SIGTERM, signal.SIGHUP)
     previous = {number: signal.getsignal(number) for number in signals}
 
-    def terminate(number, frame):
-        # A repeated graceful termination must not interrupt registry cleanup.
+    def terminate(number, _frame):
         for item in signals:
             signal.signal(item, signal.SIG_IGN)
         if on_termination is not None:
@@ -130,35 +144,68 @@ def create_owned_session(config, sessions, model, prompt, resume, facet, registr
     return identifier, attach_command(sessions, config, identifier), ownership
 
 
+def saved_terminal_title(env):
+    """Capture the owning terminal title before the TUI changes it."""
+    terminal = env.get("HC_TERMINAL_ID")
+    if not terminal:
+        return None
+    try:
+        record = subprocess.run(["hc", "get", terminal, "--json"], env=env,
+                                capture_output=True, text=True, timeout=1, check=True)
+        title = json.loads(record.stdout).get("title")
+        if isinstance(title, str):
+            return "".join(c for c in title[:4096] if ord(c) >= 32 and not 127 <= ord(c) <= 159)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def restore_terminal_title(title):
+    if title is not None:
+        try:
+            with open("/dev/tty", "wb", buffering=0) as terminal:
+                terminal.write(("\x1b]0;" + title + "\x1b\\").encode())
+        except (OSError, ValueError):
+            pass
+
+
 def wait_for_tui(command, env, supervise=None, after_exit=None):
-    child = subprocess.Popen(command, env=env)
-    stop = threading.Event()
+    title = saved_terminal_title(env)
+    child = None
+    stop = None
     watcher = None
-    if supervise is not None:
-        watcher = threading.Thread(target=supervise, args=(child, stop), daemon=True)
-        watcher.start()
     normal_exit = False
     try:
+        child = subprocess.Popen(command, env=env)
+        stop = threading.Event()
+        if supervise is not None:
+            watcher = threading.Thread(target=supervise, args=(child, stop), daemon=True)
+            watcher.start()
         result = child.wait()
         normal_exit = True
         return result
     except BaseException:
-        try:
-            child.terminate()
-        except ProcessLookupError:
-            pass
-        try:
-            child.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            child.kill()
-            child.wait()
+        if child is not None:
+            try:
+                child.terminate()
+            except ProcessLookupError:
+                pass
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
         raise
     finally:
-        stop.set()
+        if stop is not None:
+            stop.set()
         if watcher is not None:
             watcher.join(timeout=2)
-        if normal_exit and after_exit is not None:
-            after_exit()
+        try:
+            if normal_exit and after_exit is not None:
+                after_exit()
+        finally:
+            restore_terminal_title(title)
 
 
 def run(config, model, prompt, resume=None, sessions=None, storage=None,
@@ -184,8 +231,22 @@ def _run(config, model, prompt, resume, sessions, storage, launch_config, facet,
     # on terminal termination. Normal TUI exit retains native quit/detach behavior.
     if not os.environ.get("HC_TERMINAL_ID"):
         if not reap_owned_on_exit:
-            return wait_for_tui(polytoken_command(config, sessions, model, prompt, resume, facet),
-                                dict(os.environ))
+            settings = launchconfig.load(launch_config)
+            mode, directory = launchconfig.resolve_selection(
+                sessions, storage, settings, resume=sessions is None and resume is not None)
+            effective = launchconfig.merged_environment(settings, dict(os.environ))
+            launchconfig.validate_native_roots(mode, effective, dict(os.environ))
+            if mode == "disposable":
+                root = Path(tempfile.mkdtemp(prefix="ph-", dir="/tmp"))
+                directory = str(root / "sessions")
+                try:
+                    return wait_for_tui(polytoken_command(config, directory, model, prompt, resume, facet),
+                                        effective)
+                finally:
+                    ignore_termination()
+                    cleanup_registry(root, effective)
+            return wait_for_tui(polytoken_command(config, directory, model, prompt, resume, facet),
+                                effective)
         settings = launchconfig.load(launch_config)
         mode, directory = launchconfig.resolve_selection(
             sessions, storage, settings, resume=sessions is None and resume is not None)
@@ -229,11 +290,11 @@ def _run(config, model, prompt, resume, sessions, storage, launch_config, facet,
         # Polytoken omits the CLI registry in native mode; the derived value
         # records the same root the validated environment selects.
         registry = launchconfig.native_registry(effective)
-    env = reporter_environment(effective, registry)
-    mark_terminal(["polytoken.managed=1"])
+    env = label_environment(effective, registry)
     ownership = {} if reap_owned_on_exit else None
     command = polytoken_command(config, sessions, model, prompt, resume, facet)
     try:
+        mark_terminal(["polytoken.managed=1"])
         if reap_owned_on_exit:
             state["starting"] = True
             identifier, command, owned_daemon = create_owned_session(
@@ -246,9 +307,8 @@ def _run(config, model, prompt, resume, sessions, storage, launch_config, facet,
                            f"polytoken.sessions_dir={registry or ''}"])
         elif resume is not None:
             mark_terminal([f"polytoken.session={resume}", f"polytoken.sessions_dir={registry or ''}"])
-        with terminal_output() as sink:
-            result = run_proxy(command, env, SerializedOutput(sink))
-        return result
+        return wait_for_tui(command, env, supervise=(bind_new_session_identity(registry, ownership)
+                            if registry and resume is None and not reap_owned_on_exit else None))
     finally:
         state["starting"] = False
         if reap_owned_on_exit and state["terminated"]:
@@ -300,8 +360,7 @@ def watch_daemon(record, child, stop):
 
     The strict-attach TUI outlives a terminated daemon, which would leave a
     live view terminal with frozen agent status. This watcher runs beside the
-    serialized proxy, signals only this view's own child, and exits as soon
-    as the proxy finishes.
+    direct child, signals only this view's TUI, and exits with the child.
     """
     while not stop.wait(WATCHDOG_SECONDS):
         if daemon_process_gone(record):
@@ -540,7 +599,7 @@ def bind_new_session_identity(registry, ownership=None):
 
 
 def run_attach(identifier, config=None, sessions=None, launch_config=None):
-    """View one exact live session through the serialized reporter path.
+    """View one exact live session through a direct TUI child.
 
     The child owns no registry: there is no creation, no resume, no reap and
     no cleanup, so ending the view cannot affect the daemon. Outside an hc
@@ -548,7 +607,8 @@ def run_attach(identifier, config=None, sessions=None, launch_config=None):
     """
     session_id(identifier)
     if not os.environ.get("HC_TERMINAL_ID"):
-        return wait_for_tui(attach_command(sessions, config, identifier), dict(os.environ))
+        with termination_cleanup():
+            return wait_for_tui(attach_command(sessions, config, identifier), dict(os.environ))
     settings = launchconfig.load(launch_config)
     effective = launchconfig.merged_environment(settings, dict(os.environ))
     if sessions is not None:
@@ -556,16 +616,48 @@ def run_attach(identifier, config=None, sessions=None, launch_config=None):
     else:
         launchconfig.validate_native_roots("native", effective, dict(os.environ))
         registry = launchconfig.native_registry(effective)
-    env = reporter_environment(effective, registry)
-    mark_view_started(env)
+    env = label_environment(effective, registry)
     supervisor = None
-    pinned = registry if sessions is not None else registry
-    if pinned is not None:
-        record = daemon_record(pinned, identifier)
+    if registry is not None:
+        record = daemon_record(registry, identifier)
         if record is not None:
             def supervisor(child, stop, record=record):
                 watch_daemon(record, child, stop)
-    with terminal_output() as sink:
-        return run_proxy(attach_command(registry if sessions is not None else None,
-                                        config, identifier),
-                         env, SerializedOutput(sink), supervise=supervisor)
+    with termination_cleanup():
+        mark_view_started(env)
+        return wait_for_tui(attach_command(registry if sessions is not None else None,
+                                           config, identifier), env, supervise=supervisor)
+
+
+def disposable():
+    root = Path(tempfile.mkdtemp(prefix="ph-", dir="/tmp")).resolve()
+    sessions = str(root / "sessions")
+    env = dict(os.environ)
+    child_env = label_environment(env, sessions) if env.get("HC_TERMINAL_ID") else env
+    previous = {number: signal.getsignal(number) for number in (signal.SIGTERM, signal.SIGHUP)}
+    try:
+        with termination_cleanup():
+            return wait_for_tui(["polytoken", "new", "--sessions-dir", sessions], child_env)
+    finally:
+        ignore_termination()
+        try:
+            cleanup_registry(root, env)
+        finally:
+            for number, handler in previous.items():
+                signal.signal(number, handler)
+
+
+def record():
+    """Start a normal session; record its ID when launched inside Herdr."""
+    command = ["polytoken", "new"]
+    env = label_environment(os.environ, None) if os.environ.get("HC_TERMINAL_ID") else os.environ
+    os.execvpe(command[0], command, env)
+
+
+def restore():
+    identifier, sessions = restore_labels()
+    if sessions is not None and not Path(sessions).exists():
+        raise ValueError("the session registry no longer exists")
+    # Re-enter the retained launch path so file-backed environment settings
+    # accompany a resumed daemon, while pinning the exact labeled registry.
+    return run(None, None, None, identifier, sessions)
