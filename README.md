@@ -4,7 +4,7 @@
 
 Run [Polytoken](https://docs.polytoken.dev/) in a [herdr-core](https://github.com/herdrdev/herdr-core) terminal and see when it is working or waiting for you.
 
-The adapter translates Polytoken's built-in Herdr reporter into herdr-core status. It needs no Polytoken status hooks or relay socket. A terminal proxy keeps callback status from interrupting TUI control sequences. You handle agreements, permissions and questions in the TUI yourself. The project remains experimental; [the verification record](docs/review.md) distinguishes the callback probe from stock-Polytoken and human checks.
+Polytoken 0.9.9 and newer report status directly to herdr-core via OSC 7501. Prefer 0.9.11 or newer for improved reporting when the TUI takes over an already-running turn. No status hooks or relay socket are needed. The adapter keeps the Herdr menu, session controls and restore labels; for older releases it still translates Polytoken's Herdr callbacks into OSC 7501.
 
 ## Install
 
@@ -70,9 +70,9 @@ Hook entries left in an unmigrated `hooks.json` still call `polytoken-herdr hook
 
 ## Status and limits
 
-Polytoken owns status decisions: `working` includes pending background work, `idle` means no turn or background work is pending, and `blocked` means a human decision is needed. Release clears status. Idle does not establish task success; the adapter never reports `done`.
+Polytoken owns status decisions. Native OSC 7501 adds `done` for success, `error` for failure, and a reason for `blocked` (`question` or `permission`). With the older callback bridge, `idle` alone does not establish success.
 
-The bridge removes the old asynchronous hook reduction and relay delivery path. It does not guarantee every report reaches herdr-core: a failed callback, stalled terminal or abrupt process death can still lose a report. Model and facet metadata have no equivalent in OSC 7501 and are ignored. Setting the legacy Herdr environment also activates Polytoken's documented Herdr detection, including its keyboard-mode behavior and bundled skill.
+On the native path, callbacks only store the session and registry labels used by `restore`; they never write or clear status. Both paths retain Polytoken's documented Herdr detection, including its keyboard-mode behavior and bundled skill.
 
 See [setup and recovery](docs/usage.md) and [verification and remaining checks](docs/review.md).
 

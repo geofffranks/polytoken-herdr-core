@@ -52,7 +52,9 @@ The Herdr app invokes terminal controls automatically. When using hc directly, C
 | `blocked` | A human decision is pending, including questions, permissions, goals or plan review. |
 | No status | Release cleared status, startup has not reported, or reporting is unavailable. |
 
-The adapter never emits `done`. It sets `HERDR_ENV=1`, `HERDR_PANE_ID` to the hc terminal ID and `HERDR_BIN_PATH` to this checkout's executable launcher. The callback marker binds reports to that terminal. These variables also activate Polytoken's legacy Herdr detection, including its bundled skill and keyboard mode; they do not emulate the older Herdr CLI. Use hc's own skill for terminal management.
+With Polytoken 0.9.9 and newer, native OSC 7501 also reports `done` for a successful turn, `error` for a failed turn, and `question` or `permission` as the kind of `blocked`. On this path the TUI inherits the terminal directly; callbacks only record restore labels and never translate or clear status.
+
+On older versions (or when the version check fails), the adapter uses the callback bridge. The bridge never emits `done`. The adapter sets `HERDR_ENV=1`, `HERDR_PANE_ID` to the hc terminal ID and `HERDR_BIN_PATH` to this checkout's executable launcher. The callback marker binds reports to that terminal. These variables also activate Polytoken's legacy Herdr detection, including its bundled skill and keyboard mode; they do not emulate the older Herdr CLI. Use hc's own skill for terminal management.
 
 Callbacks reopen `/dev/tty`, because their standard streams may be null. The private PTY proxy extracts only the four fixed callback OSC sequences and serializes them with TUI output at complete control-sequence and UTF-8 boundaries. A direct-write probe reproduced split-CSI corruption without this proxy. Unknown output remains TUI output; no screen text is used to infer status. Model/facet metadata is ignored because OSC 7501 has no equivalent fields.
 

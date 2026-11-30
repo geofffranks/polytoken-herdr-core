@@ -1,6 +1,7 @@
 """Launch attached Polytoken with its built-in Herdr status reporter."""
 # pattern: Imperative Shell
 import os
+import re
 import signal
 from contextlib import contextmanager
 from pathlib import Path
@@ -78,26 +79,43 @@ def wait_for_tui(command, env):
         raise
 
 
+def supports_program_status(env):
+    """Only known release versions with native OSC 7501 bypass the bridge."""
+    try:
+        version = subprocess.run(["polytoken", "--version"], env=env,
+                                 stdin=subprocess.DEVNULL, capture_output=True,
+                                 timeout=2, check=True)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    match = re.fullmatch(rb"polytoken ([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})", version.stdout.strip())
+    return match is not None and tuple(map(int, match.groups())) >= (0, 9, 9)
+
+
+def run_in_hc(config, sessions, model, prompt, resume, original, native):
+    command = polytoken_command(config, sessions, model, prompt, resume)
+    env = reporter_environment(original, sessions, native=native)
+    if native:
+        return wait_for_tui(command, env)
+    with terminal_output() as sink:
+        return run_proxy(command, env, SerializedOutput(sink))
+
+
 @termination_cleanup()
 def run(config, model, prompt, resume=None, sessions=None):
     if resume is not None:
         session_id(resume)
-    # Outside hc, use native Polytoken with no reporter or registry changes.
-    if not os.environ.get("HC_TERMINAL_ID"):
-        return wait_for_tui(polytoken_command(config, sessions, model, prompt, resume), dict(os.environ))
+    original = dict(os.environ)
+    if not original.get("HC_TERMINAL_ID"):
+        return wait_for_tui(polytoken_command(config, sessions, model, prompt, resume), original)
+    native = supports_program_status(original)
     # Explicit registries (including restore) belong to their original caller.
     # Never reap those registries or the user's default registry.
     if sessions is not None or resume is not None:
         sessions = str(Path(sessions).resolve()) if sessions is not None else None
-        env = reporter_environment(dict(os.environ), sessions)
-        with terminal_output() as sink:
-            return run_proxy(polytoken_command(config, sessions, model, prompt, resume), env, SerializedOutput(sink))
+        return run_in_hc(config, sessions, model, prompt, resume, original, native)
     root = Path(tempfile.mkdtemp(prefix="ph-", dir="/tmp"))
-    sessions = str(root / "sessions")
-    env = reporter_environment(dict(os.environ), sessions)
     try:
-        with terminal_output() as sink:
-            return run_proxy(polytoken_command(config, sessions, model, prompt, resume), env, SerializedOutput(sink))
+        return run_in_hc(config, str(root / "sessions"), model, prompt, resume, original, native)
     finally:
         ignore_termination()
-        cleanup_registry(root, env)
+        cleanup_registry(root, original)

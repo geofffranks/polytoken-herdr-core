@@ -29,6 +29,18 @@ class ReporterTests(unittest.TestCase):
                                                "polytoken.sessions_dir=/private/sessions"])
         self.assertGreater(run.call_args.kwargs["timeout"], 0)
 
+    def test_labels_only_callback_never_writes_status_or_clear(self):
+        env = dict(self.environment(), POLYTOKEN_HERDR_REPORTER="labels-only")
+        with patch.dict(os.environ, env, clear=True), \
+             patch.object(reporter, "terminal_output") as terminal, \
+             patch.object(reporter.subprocess, "run") as run:
+            self.assertEqual(reporter.callback(["report-agent", "--state", "working",
+                                               "--agent-session-id", "session-123"]), 0)
+            self.assertEqual(reporter.callback(["release-agent"]), 0)
+            terminal.assert_not_called()
+            run.assert_called_once()
+            self.assertIn("polytoken.session=session-123", run.call_args.args[0])
+
     def test_callback_refuses_unbound_or_different_terminal(self):
         for env in ({}, dict(self.environment(), HERDR_PANE_ID="t100")):
             with self.subTest(env=env), patch.dict(os.environ, env, clear=True), \

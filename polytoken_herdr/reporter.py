@@ -9,7 +9,7 @@ from .output import terminal_output
 from .report import parse_report, session_id
 
 
-def reporter_environment(original: dict[str, str], sessions: str | None) -> dict[str, str]:
+def reporter_environment(original: dict[str, str], sessions: str | None, *, native: bool = False) -> dict[str, str]:
     """Bind callbacks to this checkout only when running in an hc terminal."""
     env = dict(original)
     terminal = env.get("HC_TERMINAL_ID")
@@ -17,18 +17,20 @@ def reporter_environment(original: dict[str, str], sessions: str | None) -> dict
         return env
     env.update(HERDR_ENV="1", HERDR_PANE_ID=terminal,
                HERDR_BIN_PATH=str(Path(__file__).resolve().parents[1] / "bin" / "polytoken-herdr"),
-               POLYTOKEN_HERDR_REPORTER="1", POLYTOKEN_HERDR_SESSIONS_DIR=sessions or "")
+               POLYTOKEN_HERDR_REPORTER="labels-only" if native else "1",
+               POLYTOKEN_HERDR_SESSIONS_DIR=sessions or "")
     return env
 
 
 def callback(arguments: list[str]) -> int:
     """Translate one callback; stdout/stderr may both be /dev/null."""
     terminal = os.environ.get("HC_TERMINAL_ID")
-    if (os.environ.get("POLYTOKEN_HERDR_REPORTER") != "1" or not terminal
+    mode = os.environ.get("POLYTOKEN_HERDR_REPORTER")
+    if (mode not in {"1", "labels-only"} or not terminal
             or os.environ.get("HERDR_PANE_ID") != terminal):
         raise ValueError("pane callbacks require a bound polytoken-herdr terminal")
     report = parse_report(arguments)
-    if report.output:
+    if report.output and mode == "1":
         with terminal_output() as output:
             output.write(report.output)
     if report.session:
