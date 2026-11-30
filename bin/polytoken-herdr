@@ -1,9 +1,8 @@
 #!/bin/sh
 # Run polytoken-herdr-core commands from any directory.
 #
-#   polytoken-herdr run --global              run Polytoken here, status reported
-#   polytoken-herdr launch --global --name w  start a hidden hc-managed session
-#   polytoken-herdr prepare --global          remove obsolete global status hooks
+#   polytoken-herdr disposable  run with a temporary session registry
+#   polytoken-herdr restore     resume using this Herdr terminal's labels
 #
 # POLYTOKEN_HERDR_PYTHON overrides the interpreter (default: python3 on PATH).
 set -eu
